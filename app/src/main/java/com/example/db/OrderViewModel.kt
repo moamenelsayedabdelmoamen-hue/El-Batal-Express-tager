@@ -1212,8 +1212,11 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                         .takeIf { FirebaseStorageManager.isValidDisplayableCaptainPhoto(it) }
                         .orEmpty()
                 } else ""
+                // A captain may persist only the Storage object path (receiptImagePath /
+                // receiptStoragePath) without a download URL. Resolve that path instead of
+                // passing an empty URL, while preserving a direct URL when one is available.
                 val resolvedReceiptUrl = FirebaseStorageManager.resolveOrderImageForDisplay(
-                    rawPathOrUrl = rawReceiptUrl,
+                    rawPathOrUrl = rawReceiptUrl.ifBlank { rawReceiptPath },
                     resolvedStorageUrl = cachedReceiptUrl
                 )
                 if (rawReceiptPath.isNotBlank() && resolvedReceiptUrl.isBlank()) {
@@ -1231,9 +1234,17 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                         .orEmpty()
                 } else ""
 
+                // Keep the captain photo renderable when the order stores only its
+                // Firebase Storage path (the common post-migration representation).
+                val resolvedCaptainPhotoUrl = FirebaseStorageManager.resolveOrderImageForDisplay(
+                    rawPathOrUrl = rawPhotoUrl.ifBlank { rawPhotoPath },
+                    resolvedStorageUrl = cachedResolvedPhotoPath
+                )
+
                 val baseOrder = parsedOrder.copy(
                     receiptImageUrl = resolvedReceiptUrl,
                     receiptStoragePath = rawReceiptPath,
+                    captainPhotoUrl = resolvedCaptainPhotoUrl,
                     captainPhotoStoragePath = rawPhotoPath
                 )
 
