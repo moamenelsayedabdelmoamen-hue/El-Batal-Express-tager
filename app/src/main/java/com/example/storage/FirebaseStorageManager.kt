@@ -96,6 +96,82 @@ object FirebaseStorageManager {
         migrationAuditLog.clear()
     }
 
+    data class ExtractedOrderMedia(
+        val displayableUrl: String = "",
+        val storagePath: String = ""
+    )
+
+    internal interface StorageUrlResolverDelegate {
+        suspend fun getSdkDownloadUrl(storagePath: String): String
+        suspend fun getAuthorizedCallableUrl(storagePath: String, orderId: String?): String
+    }
+
+    private val defaultStorageUrlResolverDelegate = object : StorageUrlResolverDelegate {
+        override suspend fun getSdkDownloadUrl(storagePath: String): String {
+            val storageRef = if (storagePath.startsWith("gs://", ignoreCase = true)) {
+                Firebase.storage.getReferenceFromUrl(storagePath)
+            } else {
+                Firebase.storage.reference.child(storagePath.removePrefix("/"))
+            }
+            return kotlinx.coroutines.withTimeout(12_000L) {
+                storageRef.downloadUrl.await().toString()
+            }
+        }
+
+        override suspend fun getAuthorizedCallableUrl(storagePath: String, orderId: String?): String {
+            val payload = hashMapOf<String, Any>(
+                "storagePath" to storagePath
+            )
+            val cleanOrderId = orderId?.trim().orEmpty()
+            if (cleanOrderId.isNotEmpty()) {
+                payload["orderId"] = cleanOrderId
+            }
+            val response = kotlinx.coroutines.withTimeout(12_000L) {
+                Firebase.functions("us-central1")
+                    .getHttpsCallable("getMerchantOrderImageUrl")
+                    .call(payload)
+                    .await()
+            }
+            val result = response.data as? Map<*, *>
+            return (result?.get("url") as? String)?.trim().orEmpty()
+        }
+    }
+
+    @Volatile
+    internal var storageUrlResolverDelegateForTest: StorageUrlResolverDelegate? = null
+
+    private val inFlightStorageResolutions = ConcurrentHashMap<String, kotlinx.coroutines.Deferred<String>>()
+
+    fun clearResolvedStorageUrlCacheForTest() {
+        resolvedStorageUrlCache.clear()
+        inFlightStorageResolutions.clear()
+    }
+
+    /**
+     * Strips query parameters (tokens/signatures) before logging so secrets or signed URLs
+     * are never written to Logcat.
+     */
+    fun sanitizePathForLog(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return "<empty>"
+        val extracted = extractStoragePathFromUrl(trimmed)
+        if (extracted.isNotEmpty()) return extracted
+        val withoutQuery = trimmed.substringBefore("?").substringBefore("#")
+        return when {
+            withoutQuery.startsWith("data:image/", ignoreCase = true) -> "<data-uri>"
+            withoutQuery.startsWith("http://", ignoreCase = true) ||
+                withoutQuery.startsWith("https://", ignoreCase = true) -> {
+                try {
+                    val u = URL(withoutQuery)
+                    "${u.host}${u.path.take(80)}"
+                } catch (_: Exception) {
+                    "<remote-url>"
+                }
+            }
+            else -> withoutQuery.take(100)
+        }
+    }
+
     /**
      * Returns true if the URL is blank or a stock placeholder avatar (e.g., Unsplash default)
      * rather than a real captain/merchant image stored in Firebase Storage.
@@ -123,13 +199,15 @@ object FirebaseStorageManager {
     }
 
     /**
-     * Checks whether a URL is hosted on Firebase Storage (`https://firebasestorage...` or `gs://...`).
+     * Checks whether a URL is hosted on Firebase Storage / Google Cloud Storage
+     * (`firebasestorage.googleapis.com`, `*.firebasestorage.app`, `storage.googleapis.com`, or `gs://...`).
      */
     fun isFirebaseStorageUrl(url: String?): Boolean {
         if (url.isNullOrBlank()) return false
         val trimmed = url.trim().lowercase()
         return trimmed.contains("firebasestorage.googleapis.com") ||
             trimmed.contains(".firebasestorage.app") ||
+            trimmed.contains("storage.googleapis.com") ||
             trimmed.startsWith("gs://")
     }
 
@@ -145,7 +223,8 @@ object FirebaseStorageManager {
     }
 
     /**
-     * Checks whether a string is a displayable remote captain image URL (not blank, not placeholder, not local device URI).
+     * Checks whether a string is a displayable remote image URL (not blank, not placeholder,
+     * not local device URI, and not an expired Google Signed URL).
      */
     fun isValidDisplayableCaptainPhoto(url: String?): Boolean {
         if (url.isNullOrBlank()) return false
@@ -156,7 +235,15 @@ object FirebaseStorageManager {
             isRemoteHttpUrl(trimmed)
     }
 
-    private fun isExpiredGoogleSignedUrl(url: String): Boolean {
+    /**
+     * Checks whether a receipt image string is ready for immediate UI display
+     * (valid non-expired HTTPS/HTTP URL, data URI, or inline Base64; never local device URI or raw Storage path).
+     */
+    fun isValidDisplayableOrderReceipt(url: String?): Boolean {
+        return resolveOrderImageForDisplay(url, null).isNotEmpty()
+    }
+
+    internal fun isExpiredGoogleSignedUrl(url: String): Boolean {
         if (!url.contains("X-Goog-Expires=", ignoreCase = true)) return false
         return try {
             val params = url.substringAfter("?", "").split("&").associate {
@@ -175,6 +262,89 @@ object FirebaseStorageManager {
         } catch (_: Exception) {
             true
         }
+    }
+
+    /**
+     * Extracts a normalized Firebase Storage object path (e.g. `orders/{id}/receipts/{file}` or
+     * `captains/{uid}/profile/profile.jpg`) from a raw relative path, `gs://` URI, Firebase Storage
+     * download URL, or GCS signed URL. Returns empty string for non-Storage/invalid inputs.
+     */
+    fun extractStoragePathFromUrl(rawPathOrUrl: String?): String {
+        val trimmed = rawPathOrUrl?.trim().orEmpty()
+        if (trimmed.isEmpty() || isPlaceholderAvatarUrl(trimmed) || isLocalDeviceUri(trimmed)) {
+            return ""
+        }
+        if (trimmed.startsWith("data:image/", ignoreCase = true)) {
+            return ""
+        }
+        val candidate = when {
+            trimmed.startsWith("gs://", ignoreCase = true) -> {
+                val withoutScheme = trimmed.substring(5)
+                val slashIdx = withoutScheme.indexOf('/')
+                if (slashIdx <= 0 || slashIdx >= withoutScheme.length - 1) ""
+                else withoutScheme.substring(slashIdx + 1)
+            }
+            trimmed.startsWith("https://", ignoreCase = true) ||
+                trimmed.startsWith("http://", ignoreCase = true) -> {
+                try {
+                    val parsed = URL(trimmed)
+                    val host = parsed.host.lowercase()
+                    val rawPath = parsed.path.orEmpty()
+                    when {
+                        host.contains("firebasestorage.googleapis.com") && rawPath.contains("/o/") -> {
+                            val encodedObj = rawPath.substringAfter("/o/").substringBefore("/")
+                            java.net.URLDecoder.decode(encodedObj, "UTF-8")
+                        }
+                        host == "storage.googleapis.com" -> {
+                            val segments = rawPath.removePrefix("/").split("/", limit = 2)
+                            if (segments.size == 2) java.net.URLDecoder.decode(segments[1], "UTF-8") else ""
+                        }
+                        host.endsWith(".storage.googleapis.com") || host.endsWith(".firebasestorage.app") -> {
+                            java.net.URLDecoder.decode(rawPath.removePrefix("/"), "UTF-8")
+                        }
+                        else -> ""
+                    }
+                } catch (_: Exception) {
+                    ""
+                }
+            }
+            else -> trimmed
+        }.trim().removePrefix("/")
+
+        if (candidate.isEmpty() || candidate.contains("..") || candidate.contains("://")) {
+            return ""
+        }
+        return candidate
+    }
+
+    /**
+     * Separates and selects the best displayable remote URL and canonical Firebase Storage object path
+     * from a list of URL/path fields. Prevents placeholder URLs, local `content://` URIs, or expired
+     * signed URLs from shadowing valid Storage paths on the same Firestore document.
+     */
+    fun extractBestMediaReference(
+        urlCandidates: List<String?>,
+        pathCandidates: List<String?> = emptyList()
+    ): ExtractedOrderMedia {
+        val cleanedUrls = urlCandidates.mapNotNull { it?.trim()?.takeIf { s -> s.isNotEmpty() } }
+        val cleanedPaths = pathCandidates.mapNotNull { it?.trim()?.takeIf { s -> s.isNotEmpty() } }
+        val allCandidates = cleanedUrls + cleanedPaths
+
+        val validRemoteUrls = allCandidates.filter { isValidDisplayableCaptainPhoto(it) }
+        val bestUrl = validRemoteUrls.firstOrNull { isFirebaseStorageUrl(it) }
+            ?: validRemoteUrls.firstOrNull()
+            ?: ""
+
+        // Prefer explicit Storage path fields first, then recover path from any Storage/GCS URL
+        // (including expired signed URLs so they can be refreshed seamlessly).
+        val bestPath = cleanedPaths.firstNotNullOfOrNull { extractStoragePathFromUrl(it).takeIf { p -> p.isNotEmpty() } }
+            ?: cleanedUrls.firstNotNullOfOrNull { extractStoragePathFromUrl(it).takeIf { p -> p.isNotEmpty() } }
+            ?: ""
+
+        return ExtractedOrderMedia(
+            displayableUrl = bestUrl,
+            storagePath = bestPath
+        )
     }
 
     /**
@@ -265,163 +435,133 @@ object FirebaseStorageManager {
     }
 
     /**
-     * Resolves a Firebase Storage path (e.g. `captains/{uid}/profile.jpg`), `gs://...` reference,
+     * Resolves a Firebase Storage path (e.g. `captains/{uid}/profile/profile.jpg` or
+     * `orders/{orderId}/receipts/{file}`), `gs://...` reference, expired signed URL,
      * or direct HTTPS URL into a displayable download URL.
+     *
+     * Deduplicates concurrent requests for the same path, caches valid results (including
+     * authorized signed URLs until expiry), and passes `orderId` to the server callable fallback
+     * so authorization can be verified strictly against `orders/{orderId}`.
      */
-    suspend fun resolveFirebaseStorageDownloadUrl(rawPathOrUrl: String?): String = withContext(Dispatchers.IO) {
+    suspend fun resolveFirebaseStorageDownloadUrl(
+        rawPathOrUrl: String?,
+        orderId: String? = null,
+        bypassCache: Boolean = false
+    ): String = withContext(Dispatchers.IO) {
         val trimmed = rawPathOrUrl?.trim().orEmpty()
         if (trimmed.isEmpty() || isPlaceholderAvatarUrl(trimmed) || isLocalDeviceUri(trimmed)) {
             return@withContext ""
         }
-        if (trimmed.startsWith("https://", ignoreCase = true) ||
-            trimmed.startsWith("http://", ignoreCase = true) ||
-            trimmed.startsWith("data:image/", ignoreCase = true)
-        ) {
+
+        val isRemote = isRemoteHttpUrl(trimmed)
+        val isExpiredSigned = isRemote && isExpiredGoogleSignedUrl(trimmed)
+
+        if (isRemote && !isExpiredSigned && !bypassCache) {
             return@withContext trimmed
         }
-        resolvedStorageUrlCache[trimmed]?.let { cached ->
-            if (isValidDisplayableCaptainPhoto(cached)) return@withContext cached
-            resolvedStorageUrlCache.remove(trimmed)
+
+        val normalizedPath = extractStoragePathFromUrl(trimmed)
+        if (normalizedPath.isEmpty()) {
+            return@withContext if (isRemote && !isExpiredSigned) trimmed else ""
         }
-        try {
-            val storageRef = if (trimmed.startsWith("gs://", ignoreCase = true)) {
-                Firebase.storage.getReferenceFromUrl(trimmed)
+
+        val cleanOrderId = orderId?.trim().orEmpty()
+        val cacheKey = if (cleanOrderId.isNotEmpty()) "$normalizedPath|$cleanOrderId" else normalizedPath
+
+        if (!bypassCache) {
+            val cached = resolvedStorageUrlCache[cacheKey] ?: resolvedStorageUrlCache[normalizedPath]
+            if (cached != null) {
+                if (isValidDisplayableCaptainPhoto(cached)) return@withContext cached
+                resolvedStorageUrlCache.remove(cacheKey)
+                resolvedStorageUrlCache.remove(normalizedPath)
+            }
+        } else {
+            resolvedStorageUrlCache.remove(cacheKey)
+            resolvedStorageUrlCache.remove(normalizedPath)
+        }
+
+        val existingInFlight = if (!bypassCache) inFlightStorageResolutions[cacheKey] else null
+        if (existingInFlight != null && existingInFlight.isActive) {
+            return@withContext try {
+                existingInFlight.await()
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                ""
+            }
+        }
+
+        val deferred = kotlinx.coroutines.CompletableDeferred<String>()
+        inFlightStorageResolutions[cacheKey] = deferred
+
+        val delegate = storageUrlResolverDelegateForTest ?: defaultStorageUrlResolverDelegate
+        val logPath = sanitizePathForLog(normalizedPath)
+
+        val resolvedUrl = try {
+            val sdkUrl = try {
+                val candidate = delegate.getSdkDownloadUrl(normalizedPath)
+                if (isValidDisplayableCaptainPhoto(candidate)) candidate else ""
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (storageError: Exception) {
+                val errKind = storageError.javaClass.simpleName
+                safeLogW("Storage SDK read failed [$errKind] for '$logPath'; trying merchant-authorized callable")
+                ""
+            }
+
+            if (sdkUrl.isNotEmpty()) {
+                resolvedStorageUrlCache[normalizedPath] = sdkUrl
+                resolvedStorageUrlCache[cacheKey] = sdkUrl
+                sdkUrl
             } else {
-                Firebase.storage.reference.child(trimmed.removePrefix("/"))
-            }
-            val url = kotlinx.coroutines.withTimeout(6000L) {
-                storageRef.downloadUrl.await().toString()
-            }
-            if (url.isNotBlank()) {
-                resolvedStorageUrlCache[trimmed] = url
-            }
-            return@withContext url
-        } catch (storageError: Exception) {
-            safeLogW("Storage SDK could not resolve '$trimmed': ${storageError.message}; trying merchant-authorized URL")
-            try {
-                val response = kotlinx.coroutines.withTimeout(10_000L) {
-                    Firebase.functions("us-central1")
-                        .getHttpsCallable("getMerchantOrderImageUrl")
-                        .call(hashMapOf("storagePath" to trimmed))
-                        .await()
+                try {
+                    val signedUrl = delegate.getAuthorizedCallableUrl(
+                        storagePath = normalizedPath,
+                        orderId = cleanOrderId.ifBlank { null }
+                    )
+                    if (isValidDisplayableCaptainPhoto(signedUrl)) {
+                        resolvedStorageUrlCache[normalizedPath] = signedUrl
+                        resolvedStorageUrlCache[cacheKey] = signedUrl
+                        signedUrl
+                    } else {
+                        safeLogW("Authorized callable returned empty/invalid URL for '$logPath'")
+                        ""
+                    }
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (callableError: Exception) {
+                    val callErrKind = callableError.javaClass.simpleName
+                    safeLogE("Authorized image resolution failed [$callErrKind] for '$logPath'")
+                    ""
                 }
-                val result = response.data as? Map<*, *>
-                val signedUrl = result?.get("url") as? String
-                if (signedUrl != null && isValidDisplayableCaptainPhoto(signedUrl)) {
-                    return@withContext signedUrl
-                }
-                safeLogW("Authorized image URL callable returned no valid URL for '$trimmed'")
-            } catch (callableError: Exception) {
-                safeLogE(
-                    "Could not resolve private order image '$trimmed' via authorized fallback: ${callableError.message}",
-                    callableError
-                )
             }
-            ""
+        } finally {
+            inFlightStorageResolutions.remove(cacheKey, deferred)
         }
+
+        deferred.complete(resolvedUrl)
+        resolvedUrl
     }
 
     /**
-     * Searches Firebase Storage under `captains/{captainId}/...`, `drivers/{captainId}/...`,
-     * `captain_photos/{captainId}/...`, `profile_images/{captainId}/...`, `avatars/{captainId}/...`,
-     * and `users/{captainId}/...` to find a captain's real uploaded photo URL.
+     * Resolves a captain's canonical profile photo (`captains/{captainId}/profile/profile.jpg`)
+     * without scanning unauthorized/legacy Storage folders that `storage.rules` strictly denies.
      */
     suspend fun findCaptainPhotoInStorage(
         captainId: String,
+        orderId: String? = null,
         bypassCache: Boolean = false
     ): String = withContext(Dispatchers.IO) {
         val cleanId = captainId.trim()
         if (cleanId.isEmpty()) return@withContext ""
-        val cacheKey = "captain_lookup:$cleanId"
-        if (!bypassCache) {
-            resolvedStorageUrlCache[cacheKey]?.let { cached ->
-                if (cached.isNotBlank()) return@withContext cached
-            }
-        } else {
-            resolvedStorageUrlCache.remove(cacheKey)
-        }
-
-        // Canonical path written by the captain app (and readable by the merchant while that
-        // captain is on one of its orders, per storage.rules). Try it before any folder listing.
         val canonicalProfilePath = "captains/$cleanId/profile/profile.jpg"
-        resolveFirebaseStorageDownloadUrl(canonicalProfilePath).takeIf { it.isNotBlank() }?.let { url ->
-            resolvedStorageUrlCache[cacheKey] = url
-            return@withContext url
-        }
-
-        val storage = Firebase.storage
-        val folderPrefixes = listOf(
-            "captains/$cleanId",
-            "drivers/$cleanId",
-            "captain_photos/$cleanId",
-            "profile_images/$cleanId",
-            "avatars/$cleanId",
-            "users/$cleanId"
+        resolveFirebaseStorageDownloadUrl(
+            rawPathOrUrl = canonicalProfilePath,
+            orderId = orderId,
+            bypassCache = bypassCache
         )
-        for (prefix in folderPrefixes) {
-            try {
-                val listResult = kotlinx.coroutines.withTimeout(4500L) {
-                    storage.reference.child(prefix).list(10).await()
-                }
-                val preferredItem = listResult.items.firstOrNull { item ->
-                    val n = item.name.lowercase()
-                    n.contains("profile") || n.contains("avatar") || n.contains("photo") ||
-                        n.contains("face") || n.contains("image") || n.contains("logo") || n.contains("selfie")
-                } ?: listResult.items.firstOrNull()
-                if (preferredItem != null) {
-                    val url = kotlinx.coroutines.withTimeout(4500L) {
-                        preferredItem.downloadUrl.await().toString()
-                    }
-                    if (url.isNotBlank()) {
-                        resolvedStorageUrlCache[cacheKey] = url
-                        return@withContext url
-                    }
-                }
-            } catch (_: Exception) {
-            }
-        }
-
-        val directCandidates = listOf(
-            "captains/$cleanId/profile.jpg",
-            "captains/$cleanId/profile.png",
-            "captains/$cleanId/avatar.jpg",
-            "captains/$cleanId/avatar.png",
-            "captains/$cleanId/photo.jpg",
-            "captains/$cleanId/photo.png",
-            "captains/$cleanId/logo.jpg",
-            "captains/$cleanId/logo.png",
-            "captains/$cleanId/image.jpg",
-            "captains/$cleanId.jpg",
-            "captains/$cleanId.png",
-            "drivers/$cleanId/profile.jpg",
-            "drivers/$cleanId/avatar.jpg",
-            "drivers/$cleanId/photo.jpg",
-            "drivers/$cleanId.jpg",
-            "users/$cleanId/profile.jpg",
-            "users/$cleanId/photo.jpg",
-            "profile_images/$cleanId/profile.jpg",
-            "profile_images/$cleanId.jpg",
-            "profile_images/$cleanId.png",
-            "captain_photos/$cleanId/profile.jpg",
-            "captain_photos/$cleanId.jpg",
-            "captain_photos/$cleanId.png",
-            "avatars/$cleanId.jpg",
-            "avatars/$cleanId.png"
-        )
-        for (path in directCandidates) {
-            try {
-                val url = kotlinx.coroutines.withTimeout(3500L) {
-                    storage.reference.child(path).downloadUrl.await().toString()
-                }
-                if (url.isNotBlank()) {
-                    resolvedStorageUrlCache[cacheKey] = url
-                    return@withContext url
-                }
-            } catch (_: Exception) {
-            }
-        }
-        ""
     }
+
 
     /**
      * Checks whether a URL is a legacy external image URL (such as old third-party hosted links)
@@ -704,7 +844,7 @@ object FirebaseStorageManager {
                 throw IllegalStateException("تعذر استخراج رابط تحميل صالح من Firebase Storage")
             }
             resolvedStorageUrlCache[storagePath] = downloadUrl
-            safeLogD("Uploaded merchant logo to Firebase Storage ($storagePath): $downloadUrl")
+            safeLogD("Uploaded merchant logo to Firebase Storage ($storagePath)")
             Result.success(
                 StorageUploadResult(
                     downloadUrl = downloadUrl,
@@ -830,7 +970,7 @@ object FirebaseStorageManager {
                 path = uploadResult.storagePath
             )
 
-            safeLogD("Migration succeeded for $merchantUid: $legacyImageUrl -> ${uploadResult.downloadUrl}")
+            safeLogD("Migration succeeded for $merchantUid -> ${uploadResult.storagePath}")
             return@withContext updateRecord(
                 step = MigrationStepStatus.SUCCESS,
                 newUrl = uploadResult.downloadUrl,

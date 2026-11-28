@@ -44,6 +44,7 @@ interface CandidateCaptain {
   name: string;
   phone: string;
   profileImageUrl: string;
+  profileImagePath: string;
   fcmToken?: string;
   distanceKm: number;
 }
@@ -452,11 +453,18 @@ export async function runAutoDispatch(
       loc.longitude
     );
 
+    const resolvedProfilePath = String(
+      data.profileImagePath || data.personalImage || data.avatarUri || ""
+    ).trim();
+    const resolvedProfileUrl = String(
+      data.profileImageUrl || data.photoUrl || resolvedProfilePath || ""
+    ).trim();
     candidates.push({
       id: doc.id,
       name: data.name || data.captainName || "الكابتن",
       phone: data.phone || data.phoneNumber || "",
-      profileImageUrl: data.profileImageUrl || data.photoUrl || data.profileImagePath || data.personalImage || data.avatarUri || "",
+      profileImageUrl: resolvedProfileUrl,
+      profileImagePath: resolvedProfilePath,
       fcmToken: data.fcmToken,
       distanceKm: distanceKm
     });
@@ -536,6 +544,7 @@ export async function runAutoDispatch(
           captainName: candidate.name,
           captainPhone: candidate.phone,
           captainPhotoUrl: candidate.profileImageUrl,
+          captainPhotoPath: candidate.profileImagePath,
           driver_name: candidate.name,
           driverPhone: candidate.phone,
           status: "accepted",
@@ -3878,6 +3887,161 @@ export const adminReviewManualSubscriptionRequest = functions
 
     return result;
   });
+
+const ORDER_RECEIPT_PATH_REGEX = /^orders\/([A-Za-z0-9_-]{1,128})\/receipts\/([A-Za-z0-9_.-]{1,160}\.(?:jpg|jpeg|png|webp))$/i;
+const CAPTAIN_PROFILE_PATH_REGEX = /^captains\/([A-Za-z0-9_-]{1,128})\/profile\/([A-Za-z0-9_.-]{1,160}\.(?:jpg|jpeg|png|webp))$/i;
+
+function isMerchantOwnerOfOrderData(orderData: FirebaseFirestore.DocumentData, uid: string): boolean {
+  const ownerFields = [
+    orderData.merchantId,
+    orderData.userId,
+    orderData.restaurantId,
+    orderData.storeId,
+    orderData.vendorId,
+    orderData.ownerId
+  ];
+  return ownerFields.some((val) => typeof val === "string" && val.trim() === uid);
+}
+
+function isCaptainAssignedToOrderData(orderData: FirebaseFirestore.DocumentData, uid: string): boolean {
+  const captainFields = [
+    orderData.captainId,
+    orderData.driverId,
+    orderData.captainUid,
+    orderData.assignedCaptainId
+  ];
+  return captainFields.some((val) => typeof val === "string" && val.trim() === uid);
+}
+
+/**
+ * Zero-trust callable that mints a short-lived (15-minute) read-only signed URL
+ * ONLY for:
+ * 1) Order receipts (`orders/{orderId}/receipts/{file}`) belonging to an order owned by the calling merchant
+ *    (or assigned to the calling captain, or an active admin).
+ * 2) Captain profile photos (`captains/{captainId}/profile/{file}`) for a captain assigned to an order
+ *    owned by the calling merchant (including completed orders after activeMerchantId is cleared),
+ *    or actively linked to the calling merchant, or the captain themselves, or an active admin.
+ *
+ * Strictly rejects private captain documents, subscription receipts, traversal paths, and cross-merchant access.
+ */
+export const getMerchantOrderImageUrl = functions
+  .region("us-central1")
+  .https.onCall(async (data, context) => {
+    const callerUid = context.auth?.uid;
+    if (!callerUid) {
+      throw new functions.https.HttpsError("unauthenticated", "يجب تسجيل الدخول أولاً.");
+    }
+
+    const rawStoragePath = typeof data?.storagePath === "string" ? data.storagePath.trim() : "";
+    const requestedOrderId = typeof data?.orderId === "string" ? data.orderId.trim() : "";
+    if (
+      !rawStoragePath ||
+      rawStoragePath.length > 300 ||
+      rawStoragePath.startsWith("/") ||
+      rawStoragePath.includes("..") ||
+      rawStoragePath.includes("\\")
+    ) {
+      throw new functions.https.HttpsError("invalid-argument", "مسار الصورة غير صالح.");
+    }
+
+    const isAdmin = await isAdminCaller(context);
+    const merchantSnap = isAdmin ? null : await db.collection("merchants").doc(callerUid).get();
+    const merchantData = merchantSnap?.exists ? merchantSnap.data() || {} : null;
+    const isVerifiedMerchant = Boolean(
+      merchantSnap?.exists &&
+      (!merchantData?.accountType || String(merchantData.accountType).toLowerCase() === "merchant")
+    );
+
+    const receiptMatch = ORDER_RECEIPT_PATH_REGEX.exec(rawStoragePath);
+    const captainProfileMatch = CAPTAIN_PROFILE_PATH_REGEX.exec(rawStoragePath);
+
+    if (receiptMatch) {
+      const pathOrderId = receiptMatch[1];
+      if (requestedOrderId && requestedOrderId !== pathOrderId) {
+        throw new functions.https.HttpsError("permission-denied", "معرف الطلب غير مطابق لمسار الإيصال.");
+      }
+      const orderSnap = await db.collection("orders").doc(pathOrderId).get();
+      if (!orderSnap.exists) {
+        throw new functions.https.HttpsError("not-found", "الطلب غير موجود.");
+      }
+      const orderData = orderSnap.data() || {};
+      const authorized =
+        isAdmin ||
+        (isVerifiedMerchant && isMerchantOwnerOfOrderData(orderData, callerUid)) ||
+        isCaptainAssignedToOrderData(orderData, callerUid);
+      if (!authorized) {
+        throw new functions.https.HttpsError("permission-denied", "غير مصرح لك بعرض إيصال هذا الطلب.");
+      }
+    } else if (captainProfileMatch) {
+      const targetCaptainId = captainProfileMatch[1];
+      let authorized = isAdmin || callerUid === targetCaptainId;
+
+      if (!authorized && isVerifiedMerchant) {
+        if (requestedOrderId) {
+          const orderSnap = await db.collection("orders").doc(requestedOrderId).get();
+          if (orderSnap.exists) {
+            const orderData = orderSnap.data() || {};
+            if (
+              isMerchantOwnerOfOrderData(orderData, callerUid) &&
+              isCaptainAssignedToOrderData(orderData, targetCaptainId)
+            ) {
+              authorized = true;
+            }
+          }
+        }
+
+        if (!authorized) {
+          const captainSnap = await db.collection("captains").doc(targetCaptainId).get();
+          const captainData = captainSnap.exists ? captainSnap.data() || {} : {};
+          if (
+            String(captainData.activeMerchantId || "").trim() === callerUid ||
+            String(captainData.currentMerchantId || "").trim() === callerUid
+          ) {
+            authorized = true;
+          }
+        }
+
+        if (!authorized) {
+          const linkedOrderSnap = await db
+            .collection("orders")
+            .where("merchantId", "==", callerUid)
+            .where("captainId", "==", targetCaptainId)
+            .limit(1)
+            .get();
+          if (!linkedOrderSnap.empty) {
+            authorized = true;
+          }
+        }
+      }
+
+      if (!authorized) {
+        throw new functions.https.HttpsError("permission-denied", "غير مصرح لك بعرض صورة هذا الكابتن.");
+      }
+    } else {
+      throw new functions.https.HttpsError("permission-denied", "مسار التخزين المطلوب غير مسموح به.");
+    }
+
+    const bucket = admin.storage().bucket();
+    const file = bucket.file(rawStoragePath);
+    const [exists] = await file.exists();
+    if (!exists) {
+      throw new functions.https.HttpsError("not-found", "ملف الصورة غير موجود في التخزين.");
+    }
+
+    const expiresAtMs = Date.now() + 15 * 60 * 1000;
+    const [signedUrl] = await file.getSignedUrl({
+      version: "v4",
+      action: "read",
+      expires: expiresAtMs
+    });
+
+    return {
+      url: signedUrl,
+      storagePath: rawStoragePath,
+      expiresAtMs
+    };
+  });
+
 
 
 

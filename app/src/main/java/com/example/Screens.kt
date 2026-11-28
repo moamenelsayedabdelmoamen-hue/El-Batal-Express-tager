@@ -146,7 +146,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import coil.compose.AsyncImage
+import com.example.ui.components.FullScreenOrderImageDialog
+import com.example.ui.components.OrderReceiptImageCard
+import com.example.ui.components.rememberOrderImageModel
 import com.example.ui.theme.Primary
 import com.example.R
 import android.app.Activity
@@ -3885,10 +3887,16 @@ fun CaptainInfoSection(
     captainLng: Double? = null,
     showLiveMap: Boolean = false,
     orderKey: String = "",
-    captainId: String = ""
+    captainId: String = "",
+    captainPhotoStoragePath: String = ""
 ) {
     val context = LocalContext.current
     val cleanCaptainId = captainId.trim()
+    val cleanOrderKey = orderKey.trim()
+    val effectiveCaptainPhotoPath = remember(captainPhotoStoragePath, captainPhotoUrl) {
+        captainPhotoStoragePath.trim()
+            .ifBlank { FirebaseStorageManager.extractStoragePathFromUrl(captainPhotoUrl.orEmpty()) }
+    }
     val isAssigned = (captainName.isNotBlank() &&
             captainName != "في انتظار كابتن" &&
             captainName != "في انتظار قبول كابتن") || cleanCaptainId.isNotEmpty()
@@ -3900,87 +3908,112 @@ fun CaptainInfoSection(
     val realCaptainPhone = captainPhone.trim().takeIf { it.isNotEmpty() && it != "01098765432" }.orEmpty()
     val hasRealCaptainPhone = realCaptainPhone.isNotEmpty()
 
-    var resolvedCaptainPhotoUrl by remember(captainPhotoUrl, cleanCaptainId) {
+    var resolvedCaptainPhotoUrl by remember(captainPhotoUrl, effectiveCaptainPhotoPath, cleanCaptainId) {
         mutableStateOf(
             captainPhotoUrl?.trim()
                 ?.takeIf { FirebaseStorageManager.isValidDisplayableCaptainPhoto(it) }
                 .orEmpty()
         )
     }
+    var isResolvingCaptainPhoto by remember(captainPhotoUrl, effectiveCaptainPhotoPath, cleanCaptainId) {
+        mutableStateOf(
+            resolvedCaptainPhotoUrl.isBlank() &&
+                (effectiveCaptainPhotoPath.isNotBlank() || cleanCaptainId.isNotEmpty())
+        )
+    }
+    var captainImageLoading by remember(resolvedCaptainPhotoUrl) { mutableStateOf(false) }
     var captainImageFailed by remember(resolvedCaptainPhotoUrl) { mutableStateOf(false) }
-    var retriedStorageLookup by remember(cleanCaptainId, captainPhotoUrl) { mutableStateOf(false) }
+    var retriedStorageLookup by remember(cleanCaptainId, captainPhotoUrl, effectiveCaptainPhotoPath) { mutableStateOf(false) }
+    var captainImageRetryNonce by remember(cleanCaptainId, captainPhotoUrl, effectiveCaptainPhotoPath) { mutableIntStateOf(0) }
     var showFullCaptainPhoto by remember { mutableStateOf(false) }
 
-    LaunchedEffect(captainPhotoUrl, cleanCaptainId) {
+    LaunchedEffect(captainPhotoUrl, effectiveCaptainPhotoPath, cleanCaptainId, cleanOrderKey) {
         val raw = captainPhotoUrl?.trim().orEmpty()
-        val resolvedFromRaw = when {
-            raw.isNotBlank() && !FirebaseStorageManager.isPlaceholderAvatarUrl(raw) && !FirebaseStorageManager.isLocalDeviceUri(raw) -> {
-                if (FirebaseStorageManager.isRemoteHttpUrl(raw)) raw
-                else FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(raw)
+        // Fast-path: if we already have a valid, non-expired displayable URL, render immediately
+        // without triggering unnecessary Firebase Storage calls.
+        if (raw.isNotBlank() && FirebaseStorageManager.isValidDisplayableCaptainPhoto(raw)) {
+            resolvedCaptainPhotoUrl = raw
+            isResolvingCaptainPhoto = false
+            captainImageFailed = false
+            return@LaunchedEffect
+        }
+
+        if (effectiveCaptainPhotoPath.isBlank() && cleanCaptainId.isEmpty()) {
+            resolvedCaptainPhotoUrl = ""
+            isResolvingCaptainPhoto = false
+            return@LaunchedEffect
+        }
+
+        isResolvingCaptainPhoto = true
+        val resolvedFromPath = if (effectiveCaptainPhotoPath.isNotBlank()) {
+            FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(
+                rawPathOrUrl = effectiveCaptainPhotoPath,
+                orderId = cleanOrderKey.ifBlank { null }
+            )
+        } else {
+            ""
+        }
+
+        val finalPhotoUrl = when {
+            FirebaseStorageManager.isValidDisplayableCaptainPhoto(resolvedFromPath) -> resolvedFromPath
+            cleanCaptainId.isNotEmpty() -> {
+                FirebaseStorageManager.findCaptainPhotoInStorage(
+                    captainId = cleanCaptainId,
+                    orderId = cleanOrderKey.ifBlank { null }
+                )
             }
             else -> ""
         }
 
-        val finalPhotoUrl = when {
-            FirebaseStorageManager.isFirebaseStorageUrl(resolvedFromRaw) &&
-                FirebaseStorageManager.isValidDisplayableCaptainPhoto(resolvedFromRaw) -> resolvedFromRaw
-            cleanCaptainId.isNotEmpty() -> {
-                val fromStorage = FirebaseStorageManager.findCaptainPhotoInStorage(cleanCaptainId)
-                fromStorage.ifBlank {
-                    resolvedFromRaw.takeIf { FirebaseStorageManager.isValidDisplayableCaptainPhoto(it) }.orEmpty()
-                }
-            }
-            else -> resolvedFromRaw.takeIf { FirebaseStorageManager.isValidDisplayableCaptainPhoto(it) }.orEmpty()
-        }
-
-        resolvedCaptainPhotoUrl = finalPhotoUrl
+        resolvedCaptainPhotoUrl = finalPhotoUrl.takeIf { FirebaseStorageManager.isValidDisplayableCaptainPhoto(it) }.orEmpty()
+        isResolvingCaptainPhoto = false
         captainImageFailed = false
     }
 
-    LaunchedEffect(captainImageFailed, cleanCaptainId) {
-        if (captainImageFailed && cleanCaptainId.isNotEmpty() && !retriedStorageLookup) {
+    LaunchedEffect(captainImageFailed, cleanCaptainId, effectiveCaptainPhotoPath, cleanOrderKey) {
+        if (captainImageFailed && !retriedStorageLookup && (effectiveCaptainPhotoPath.isNotBlank() || cleanCaptainId.isNotEmpty())) {
             retriedStorageLookup = true
-            val refreshedUrl = FirebaseStorageManager.findCaptainPhotoInStorage(cleanCaptainId, bypassCache = true)
-            if (refreshedUrl.isNotBlank() && refreshedUrl != resolvedCaptainPhotoUrl) {
+            isResolvingCaptainPhoto = true
+            val refreshedUrl = when {
+                effectiveCaptainPhotoPath.isNotBlank() ->
+                    FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(
+                        rawPathOrUrl = effectiveCaptainPhotoPath,
+                        orderId = cleanOrderKey.ifBlank { null },
+                        bypassCache = true
+                    )
+                cleanCaptainId.isNotEmpty() ->
+                    FirebaseStorageManager.findCaptainPhotoInStorage(
+                        captainId = cleanCaptainId,
+                        orderId = cleanOrderKey.ifBlank { null },
+                        bypassCache = true
+                    )
+                else -> ""
+            }
+            isResolvingCaptainPhoto = false
+            if (refreshedUrl.isNotBlank() && FirebaseStorageManager.isValidDisplayableCaptainPhoto(refreshedUrl)) {
                 resolvedCaptainPhotoUrl = refreshedUrl
                 captainImageFailed = false
+                captainImageRetryNonce += 1
             }
         }
     }
 
+    val captainAvatarModel = rememberOrderImageModel(
+        context = context,
+        imageSource = resolvedCaptainPhotoUrl,
+        retryNonce = captainImageRetryNonce
+    )
+
     if (showFullCaptainPhoto && resolvedCaptainPhotoUrl.isNotBlank() && !captainImageFailed) {
-        AlertDialog(
-            onDismissRequest = { showFullCaptainPhoto = false },
-            confirmButton = {
-                Button(onClick = { showFullCaptainPhoto = false }) {
-                    Text("إغلاق")
-                }
+        FullScreenOrderImageDialog(
+            title = "صورة الكابتن: $displayCaptainName",
+            imageUrl = resolvedCaptainPhotoUrl,
+            storagePath = effectiveCaptainPhotoPath.ifBlank {
+                if (cleanCaptainId.isNotEmpty()) "captains/$cleanCaptainId/profile/profile.jpg" else ""
             },
-            title = {
-                Text(
-                    text = "صورة الكابتن: $captainName",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
-            },
-            text = {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(340.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    AsyncImage(
-                        model = FirebaseStorageManager.resolveDisplayableImageModel(resolvedCaptainPhotoUrl),
-                        contentDescription = "صورة الكابتن بالحجم الكامل",
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clip(RoundedCornerShape(14.dp)),
-                        contentScale = ContentScale.Fit
-                    )
-                }
-            },
-            shape = RoundedCornerShape(16.dp)
+            orderId = cleanOrderKey,
+            contentDescription = "صورة الكابتن بالحجم الكامل",
+            onDismiss = { showFullCaptainPhoto = false }
         )
     }
 
@@ -4097,14 +4130,32 @@ fun CaptainInfoSection(
                         )
                         if (hasDisplayableCompletedPhoto) {
                             AsyncImage(
-                                model = FirebaseStorageManager.resolveDisplayableImageModel(resolvedCaptainPhotoUrl),
+                                model = captainAvatarModel,
                                 contentDescription = "صورة الكابتن",
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .clip(CircleShape),
                                 contentScale = ContentScale.Crop,
-                                onError = { captainImageFailed = true },
-                                onSuccess = { captainImageFailed = false }
+                                onLoading = { captainImageLoading = true },
+                                onError = { err ->
+                                    captainImageLoading = false
+                                    captainImageFailed = true
+                                    Log.w(
+                                        "OrderMediaUI",
+                                        "Completed captain avatar failed path=${FirebaseStorageManager.sanitizePathForLog(effectiveCaptainPhotoPath)} err=${err.result.throwable.javaClass.simpleName}"
+                                    )
+                                },
+                                onSuccess = {
+                                    captainImageLoading = false
+                                    captainImageFailed = false
+                                }
+                            )
+                        }
+                        if (isResolvingCaptainPhoto || (captainImageLoading && !captainImageFailed)) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp,
+                                color = Color(0xFF2E7D32)
                             )
                         }
                     }
@@ -4382,14 +4433,32 @@ fun CaptainInfoSection(
                         )
                         if (hasDisplayableActivePhoto) {
                             AsyncImage(
-                                model = FirebaseStorageManager.resolveDisplayableImageModel(resolvedCaptainPhotoUrl),
+                                model = captainAvatarModel,
                                 contentDescription = "صورة الكابتن",
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .clip(CircleShape),
                                 contentScale = ContentScale.Crop,
-                                onError = { captainImageFailed = true },
-                                onSuccess = { captainImageFailed = false }
+                                onLoading = { captainImageLoading = true },
+                                onError = { err ->
+                                    captainImageLoading = false
+                                    captainImageFailed = true
+                                    Log.w(
+                                        "OrderMediaUI",
+                                        "Active captain avatar failed path=${FirebaseStorageManager.sanitizePathForLog(effectiveCaptainPhotoPath)} err=${err.result.throwable.javaClass.simpleName}"
+                                    )
+                                },
+                                onSuccess = {
+                                    captainImageLoading = false
+                                    captainImageFailed = false
+                                }
+                            )
+                        }
+                        if (isResolvingCaptainPhoto || (captainImageLoading && !captainImageFailed)) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp,
+                                color = if (isDelayed) lateColor else Primary
                             )
                         }
 
@@ -4698,7 +4767,8 @@ fun RestaurantOrderHistoryCard(
                 captainLat = matchingTracked?.latitude,
                 captainLng = matchingTracked?.longitude,
                 orderKey = order.firestoreOrderId.ifBlank { order.id.toString() },
-                captainId = order.captainId.orEmpty()
+                captainId = order.captainId.orEmpty(),
+                captainPhotoStoragePath = order.captainPhotoStoragePath
             )
 
             // Star Rating Feature when Delivered
@@ -5255,43 +5325,27 @@ fun AutoMerchantConfirmationDialog(
         orders.filter { isOrderAwaitingMerchantConfirmation(it) }
     }
     val pendingOrder = awaitingOrders.firstOrNull { order ->
-        val key = "${order.firestoreOrderId.ifBlank { order.id.toString() }}_${order.status}_${order.receiptImageUrl}_${order.customerName}_${order.customerPhone}_${order.destinationAddress}"
+        val receiptIdentity = order.receiptStoragePath.ifBlank { order.receiptImageUrl }
+        val key = "${order.firestoreOrderId.ifBlank { order.id.toString() }}_${order.status}_${receiptIdentity}_${order.customerName}_${order.customerPhone}_${order.destinationAddress}"
         key !in dismissedSubmissionKeys
     } ?: return
 
     val orderKey = pendingOrder.firestoreOrderId.ifBlank { pendingOrder.id.toString() }
-    val submissionKey = "${orderKey}_${pendingOrder.status}_${pendingOrder.receiptImageUrl}_${pendingOrder.customerName}_${pendingOrder.customerPhone}_${pendingOrder.destinationAddress}"
+    val receiptIdentity = pendingOrder.receiptStoragePath.ifBlank { pendingOrder.receiptImageUrl }
+    val submissionKey = "${orderKey}_${pendingOrder.status}_${receiptIdentity}_${pendingOrder.customerName}_${pendingOrder.customerPhone}_${pendingOrder.destinationAddress}"
     var showRejectPrompt by remember(submissionKey) { mutableStateOf(false) }
     var rejectionReasonInput by remember(submissionKey) { mutableStateOf("") }
     var isSubmitting by remember(submissionKey) { mutableStateOf(false) }
-    var showFullImage by remember(submissionKey) { mutableStateOf(false) }
+    var fullScreenReceiptUrl by remember(submissionKey) { mutableStateOf<String?>(null) }
 
-    if (showFullImage && pendingOrder.receiptImageUrl.isNotBlank()) {
-        AlertDialog(
-            onDismissRequest = { showFullImage = false },
-            confirmButton = {
-                Button(onClick = { showFullImage = false }) {
-                    Text("إغلاق")
-                }
-            },
-            text = {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(380.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    AsyncImage(
-                        model = FirebaseStorageManager.resolveDisplayableImageModel(pendingOrder.receiptImageUrl),
-                        contentDescription = "صورة الإيصال بالحجم الكامل",
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clip(RoundedCornerShape(12.dp)),
-                        contentScale = ContentScale.Fit
-                    )
-                }
-            },
-            shape = RoundedCornerShape(16.dp)
+    if (!fullScreenReceiptUrl.isNullOrBlank()) {
+        FullScreenOrderImageDialog(
+            title = "صورة إيصال الطلب",
+            imageUrl = fullScreenReceiptUrl.orEmpty(),
+            storagePath = pendingOrder.receiptStoragePath,
+            orderId = orderKey,
+            contentDescription = "صورة الإيصال بالحجم الكامل",
+            onDismiss = { fullScreenReceiptUrl = null }
         )
     }
 
@@ -5412,42 +5466,26 @@ fun AutoMerchantConfirmationDialog(
                     }
                 }
 
-                if (pendingOrder.receiptImageUrl.isNotBlank()) {
+                if (pendingOrder.receiptImageUrl.isNotBlank() || pendingOrder.receiptStoragePath.isNotBlank()) {
                     Text(
                         text = "📸 صورة إيصال الطلب المرسلة من الكابتن:",
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.Bold
                     )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(180.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .border(1.5.dp, Primary.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
-                            .clickable { showFullImage = true },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        AsyncImage(
-                            model = FirebaseStorageManager.resolveDisplayableImageModel(pendingOrder.receiptImageUrl),
-                            contentDescription = "صورة إيصال الطلب",
-                            modifier = Modifier.fillMaxSize(),
-                            contentScale = ContentScale.Crop
-                        )
-                        Surface(
-                            color = Color.Black.copy(alpha = 0.65f),
-                            shape = RoundedCornerShape(6.dp),
-                            modifier = Modifier
-                                .align(Alignment.BottomEnd)
-                                .padding(8.dp)
-                        ) {
-                            Text(
-                                text = "🔍 اضغط للتكبير",
-                                color = Color.White,
-                                style = MaterialTheme.typography.labelSmall,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
+                    OrderReceiptImageCard(
+                        orderId = orderKey,
+                        receiptImageUrl = pendingOrder.receiptImageUrl,
+                        receiptStoragePath = pendingOrder.receiptStoragePath,
+                        height = 180.dp,
+                        borderColor = Primary.copy(alpha = 0.6f),
+                        zoomLabel = "🔍 اضغط للتكبير",
+                        onRetryResolve = { oid, path ->
+                            orderViewModel.retryOrderImageResolution(oid, path)
+                        },
+                        onClickFullScreen = { resolvedUrl ->
+                            fullScreenReceiptUrl = resolvedUrl
                         }
-                    }
+                    )
                 }
 
                 if (showRejectPrompt) {
@@ -6082,37 +6120,19 @@ fun OrganizedOrderCard(
     }
 
     var showReviewDialog by remember { mutableStateOf(false) }
-    var showFullImageDialog by remember { mutableStateOf(false) }
+    var fullScreenReceiptUrl by remember(orderActionKey) { mutableStateOf<String?>(null) }
     var rejectionReasonInput by remember(orderActionKey, order.status) { mutableStateOf("") }
     var showRejectPrompt by remember(orderActionKey, order.status) { mutableStateOf(false) }
     var isActionSubmitting by remember(orderActionKey, order.status) { mutableStateOf(false) }
 
-    if (showFullImageDialog && order.receiptImageUrl.isNotBlank()) {
-        AlertDialog(
-            onDismissRequest = { showFullImageDialog = false },
-            confirmButton = {
-                Button(onClick = { showFullImageDialog = false }) {
-                    Text("إغلاق")
-                }
-            },
-            text = {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(380.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    AsyncImage(
-                        model = FirebaseStorageManager.resolveDisplayableImageModel(order.receiptImageUrl),
-                        contentDescription = "صورة الإيصال بالحجم الكامل",
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clip(RoundedCornerShape(12.dp)),
-                        contentScale = ContentScale.Fit
-                    )
-                }
-            },
-            shape = RoundedCornerShape(16.dp)
+    if (!fullScreenReceiptUrl.isNullOrBlank()) {
+        FullScreenOrderImageDialog(
+            title = "صورة إيصال الطلب",
+            imageUrl = fullScreenReceiptUrl.orEmpty(),
+            storagePath = order.receiptStoragePath,
+            orderId = orderActionKey,
+            contentDescription = "صورة الإيصال بالحجم الكامل",
+            onDismiss = { fullScreenReceiptUrl = null }
         )
     }
 
@@ -6241,37 +6261,21 @@ fun OrganizedOrderCard(
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurface
                     )
-                    if (order.receiptImageUrl.isNotBlank()) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(200.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .border(1.5.dp, Primary.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
-                                .clickable { showFullImageDialog = true },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            AsyncImage(
-                                model = FirebaseStorageManager.resolveDisplayableImageModel(order.receiptImageUrl),
-                                contentDescription = "صورة إيصال الطلب",
-                                modifier = Modifier.fillMaxSize(),
-                                contentScale = ContentScale.Crop
-                            )
-                            Surface(
-                                color = Color.Black.copy(alpha = 0.65f),
-                                shape = RoundedCornerShape(6.dp),
-                                modifier = Modifier
-                                    .align(Alignment.BottomEnd)
-                                    .padding(8.dp)
-                            ) {
-                                Text(
-                                    text = "🔍 اضغط لتكبير صورة الإيصال",
-                                    color = Color.White,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                )
+                    if (order.receiptImageUrl.isNotBlank() || order.receiptStoragePath.isNotBlank()) {
+                        OrderReceiptImageCard(
+                            orderId = orderActionKey,
+                            receiptImageUrl = order.receiptImageUrl,
+                            receiptStoragePath = order.receiptStoragePath,
+                            height = 200.dp,
+                            borderColor = Primary.copy(alpha = 0.6f),
+                            zoomLabel = "🔍 اضغط لتكبير صورة الإيصال",
+                            onRetryResolve = { oid, path ->
+                                orderViewModel.retryOrderImageResolution(oid, path)
+                            },
+                            onClickFullScreen = { resolvedUrl ->
+                                fullScreenReceiptUrl = resolvedUrl
                             }
-                        }
+                        )
                     } else {
                         Surface(
                             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
@@ -6528,7 +6532,8 @@ fun OrganizedOrderCard(
                 captainLat = matchingTracked?.latitude,
                 captainLng = matchingTracked?.longitude,
                 orderKey = orderActionKey,
-                captainId = order.captainId.orEmpty()
+                captainId = order.captainId.orEmpty(),
+                captainPhotoStoragePath = order.captainPhotoStoragePath
             )
 
             Spacer(modifier = Modifier.height(10.dp))
@@ -6710,36 +6715,21 @@ fun OrganizedOrderCard(
                                 color = Color(0xFF424242)
                             )
                         }
-                        if (order.receiptImageUrl.isNotBlank()) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(140.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .border(1.dp, Color(0xFFFFB74D), RoundedCornerShape(10.dp))
-                                    .clickable { showFullImageDialog = true }
-                            ) {
-                                AsyncImage(
-                                    model = FirebaseStorageManager.resolveDisplayableImageModel(order.receiptImageUrl),
-                                    contentDescription = "صورة الإيصال المرسلة",
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentScale = ContentScale.Crop
-                                )
-                                Surface(
-                                    color = Color.Black.copy(alpha = 0.65f),
-                                    shape = RoundedCornerShape(6.dp),
-                                    modifier = Modifier
-                                        .align(Alignment.BottomEnd)
-                                        .padding(6.dp)
-                                ) {
-                                    Text(
-                                        text = "🔍 اضغط للتكبير",
-                                        color = Color.White,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
-                                    )
+                        if (order.receiptImageUrl.isNotBlank() || order.receiptStoragePath.isNotBlank()) {
+                            OrderReceiptImageCard(
+                                orderId = orderActionKey,
+                                receiptImageUrl = order.receiptImageUrl,
+                                receiptStoragePath = order.receiptStoragePath,
+                                height = 150.dp,
+                                borderColor = Color(0xFFFFB74D),
+                                zoomLabel = "🔍 اضغط للتكبير",
+                                onRetryResolve = { oid, path ->
+                                    orderViewModel.retryOrderImageResolution(oid, path)
+                                },
+                                onClickFullScreen = { resolvedUrl ->
+                                    fullScreenReceiptUrl = resolvedUrl
                                 }
-                            }
+                            )
                         }
 
                         if (showRejectPrompt) {
@@ -7180,7 +7170,8 @@ fun OrderHistoryCard(
                 captainLat = matchingTracked?.latitude,
                 captainLng = matchingTracked?.longitude,
                 orderKey = order.firestoreOrderId.ifBlank { order.id.toString() },
-                captainId = order.captainId.orEmpty()
+                captainId = order.captainId.orEmpty(),
+                captainPhotoStoragePath = order.captainPhotoStoragePath
             )
 
             // Star Rating Feature when Delivered

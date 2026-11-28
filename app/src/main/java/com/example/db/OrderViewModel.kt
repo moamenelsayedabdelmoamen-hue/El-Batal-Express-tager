@@ -133,6 +133,33 @@ fun DocumentSnapshot.getAnyString(vararg fields: String): String? {
     return null
 }
 
+fun DocumentSnapshot.getAllStrings(vararg fields: String): List<String> {
+    val result = mutableListOf<String>()
+    for (f in fields) {
+        try {
+            if (!contains(f)) continue
+            val raw = get(f)
+            if (raw is String && raw.isNotBlank()) {
+                result.add(raw.trim())
+            }
+        } catch (_: Exception) {
+        }
+    }
+    return result
+}
+
+fun DocumentSnapshot.getNestedStrings(parentField: String, vararg childFields: String): List<String> {
+    return try {
+        if (!contains(parentField)) return emptyList()
+        val map = get(parentField) as? Map<*, *> ?: return emptyList()
+        childFields.mapNotNull { key ->
+            (map[key] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        }
+    } catch (_: Exception) {
+        emptyList()
+    }
+}
+
 /**
  * Safely reads a Firestore boolean without throwing when legacy documents
  * contain nulls or values with an unexpected type.
@@ -506,6 +533,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
     private val resolvedOrderStoragePhotoCache = ConcurrentHashMap<String, String>()
     private val captainInfoByPhoneCache = ConcurrentHashMap<String, CaptainLocationInfo>()
     private val captainLookupTimestampMs = ConcurrentHashMap<String, Long>()
+    private val storagePathLookupTimestampMs = ConcurrentHashMap<String, Long>()
     private val pendingCreatedOrders = ConcurrentHashMap<String, DeliveryOrderEntity>()
     @Volatile
     private var merchantOrdersPermDenied: Boolean = false
@@ -619,23 +647,35 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                             "captainPhone", "captain_phone", "driverPhone", "driver_phone",
                             "captainMobile", "driverMobile", "captainPhoneNumber"
                         ) ?: ""
-                        val rawCaptPhoto = snapshot.getAnyString(
-                            "captainPhotoUrl", "captain_photo_url", "captain_photo", "captainPhoto",
-                            "driverPhotoUrl", "driver_photo_url", "driverPhoto", "driver_photo",
-                            "profileImageUrl", "profile_image_url", "photoUrl", "photo_url",
-                            "avatarUrl", "avatar_url", "imageUrl", "image_url",
-                            "profileImage", "profile_image", "profilePhoto", "profile_photo",
-                            "captainImage", "captainImageUrl", "driverImage", "driverImageUrl",
-                            "captainAvatar", "driverAvatar", "captainProfileImage", "driverProfileImage",
-                            "captainLogo", "driverLogo", "captainStoragePath", "captainPhotoPath", "driverStoragePath"
-                        ) ?: ""
+                        val captainPhotoMedia = FirebaseStorageManager.extractBestMediaReference(
+                            urlCandidates = snapshot.getAllStrings(
+                                "captainPhotoUrl", "captain_photo_url", "captain_photo", "captainPhoto",
+                                "driverPhotoUrl", "driver_photo_url", "driverPhoto", "driver_photo",
+                                "profileImageUrl", "profile_image_url", "photoUrl", "photo_url",
+                                "avatarUrl", "avatar_url", "imageUrl", "image_url",
+                                "profileImage", "profile_image", "profilePhoto", "profile_photo",
+                                "captainImage", "captainImageUrl", "driverImage", "driverImageUrl",
+                                "captainAvatar", "driverAvatar", "captainProfileImage", "driverProfileImage",
+                                "captainLogo", "driverLogo"
+                            ) + snapshot.getNestedStrings(
+                                "captain", "photoUrl", "profileImageUrl", "avatarUrl", "imageUrl"
+                            ),
+                            pathCandidates = snapshot.getAllStrings(
+                                "captainPhotoPath", "captain_photo_path", "captainStoragePath",
+                                "captain_storage_path", "driverStoragePath", "driverPhotoPath",
+                                "profileImagePath", "profile_image_path", "personalImage", "avatarUri"
+                            ) + snapshot.getNestedStrings(
+                                "captain", "profileImagePath", "photoPath", "storagePath"
+                            )
+                        )
+                        val rawCaptPhoto = captainPhotoMedia.displayableUrl
+                        val captPhotoPath = captainPhotoMedia.storagePath
                         val cachedCaptain = if (captId.isNotBlank()) captainInfoCache[captId] else null
-                        val resolvedOrderPath = if (rawCaptPhoto.isNotBlank() &&
-                            !FirebaseStorageManager.isRemoteHttpUrl(rawCaptPhoto) &&
-                            !FirebaseStorageManager.isPlaceholderAvatarUrl(rawCaptPhoto) &&
-                            !FirebaseStorageManager.isLocalDeviceUri(rawCaptPhoto)
-                        ) {
-                            resolvedOrderStoragePhotoCache[rawCaptPhoto].orEmpty()
+                        val resolvedOrderPath = if (captPhotoPath.isNotBlank()) {
+                            resolvedOrderStoragePhotoCache[captPhotoPath]
+                                .orEmpty()
+                                .takeIf { FirebaseStorageManager.isValidDisplayableCaptainPhoto(it) }
+                                .orEmpty()
                         } else ""
 
                         val mergedName = FirebaseStorageManager.selectAuthoritativeCaptainName(
@@ -664,7 +704,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                             ?: cachedCaptain?.longitude
 
                         if (captId.isNotBlank() && captId != currentTrackedCaptainId) {
-                            attachCaptainProfileListener(captId)
+                            attachCaptainProfileListener(captId, cleanOrderId)
                         }
 
                         if (captId.isNotBlank() || FirebaseStorageManager.isValidCaptainName(mergedName)) {
@@ -678,21 +718,21 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                                 status = status,
                                 estimatedArrival = eta
                             )
+                            val missingPhotoPath = if (resolvedOrderPath.isBlank() && captPhotoPath.isNotBlank()) {
+                                mapOf(captPhotoPath to cleanOrderId)
+                            } else emptyMap()
                             if (captId.isNotBlank() && (
                                     cachedCaptain == null ||
                                         !FirebaseStorageManager.isValidCaptainName(cachedCaptain.name) ||
                                         cachedCaptain.phone.isBlank() ||
-                                        !FirebaseStorageManager.isFirebaseStorageUrl(cachedCaptain.photoUrl)
+                                        !FirebaseStorageManager.isValidDisplayableCaptainPhoto(cachedCaptain.photoUrl) ||
+                                        missingPhotoPath.isNotEmpty()
                                     )
                             ) {
                                 fetchAndCacheCaptains(
                                     captainIds = setOf(captId),
-                                    storagePathsToResolve = if (resolvedOrderPath.isBlank() &&
-                                        rawCaptPhoto.isNotBlank() &&
-                                        !FirebaseStorageManager.isRemoteHttpUrl(rawCaptPhoto) &&
-                                        !FirebaseStorageManager.isPlaceholderAvatarUrl(rawCaptPhoto) &&
-                                        !FirebaseStorageManager.isLocalDeviceUri(rawCaptPhoto)
-                                    ) setOf(rawCaptPhoto) else emptySet()
+                                    storagePathsToResolve = missingPhotoPath,
+                                    captainOrderIds = mapOf(captId to cleanOrderId)
                                 )
                             }
                         } else {
@@ -707,7 +747,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             }
     }
 
-    private fun attachCaptainProfileListener(captId: String) {
+    private fun attachCaptainProfileListener(captId: String, orderId: String? = null) {
         captainTrackingListener?.remove()
         captainTrackingListener = null
         currentTrackedCaptainId = captId
@@ -742,7 +782,11 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                                 val realPhone = captSnap.getAnyString(
                                     "phone", "phoneNumber", "phone_number", "mobile", "mobileNumber", "captainPhone", "driverPhone"
                                 ) ?: ""
-                                val realPhoto = extractCaptainPhotoFromDoc(captSnap, captSnap.id, captId)
+                                val realPhoto = extractCaptainPhotoFromDoc(
+                                    doc = captSnap,
+                                    orderId = orderId,
+                                    lookupIds = arrayOf(captSnap.id, captId)
+                                )
                                 val geo = captSnap.safeGeoPoint("location") ?: captSnap.safeGeoPoint("currentLocation")
                                 val lat = geo?.latitude ?: (captSnap.get("latitude") as? Number)?.toDouble()
                                 val lng = geo?.longitude ?: (captSnap.get("longitude") as? Number)?.toDouble()
@@ -838,9 +882,12 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                     if (uid != null) {
                         hasVerifiedServerSubscriptionOnce = false
                         recomputeSubscriptionState()
+                        storagePathLookupTimestampMs.clear()
+                        captainLookupTimestampMs.clear()
                         refreshSubscriptionFromServer(uid)
                         refreshPaymentsAndRequestsFromServer(uid)
                         loadVodafoneCashSettings()
+                        rebuildMergedFirestoreOrders()
                     }
                 }
             }
@@ -1145,50 +1192,63 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val missingCaptainIds = mutableSetOf<String>()
-        val unresolvedStoragePaths = mutableSetOf<String>()
-        val captainsWithoutIdByPhone = mutableSetOf<String>()
+        val captainOrderIds = linkedMapOf<String, String>()
+        val unresolvedStoragePaths = linkedMapOf<String, String>()
         val nowMs = System.currentTimeMillis()
 
         val mappedOrders = sortedDocs.mapNotNull { doc ->
             try {
                 val parsedOrder = mapDocToOrder(doc)
-                // Receipt images are uploaded by the Captain app as Storage paths
-                // (orders/{orderId}/receipts/{file}), not public HTTP URLs. Resolve those
-                // paths before exposing them to the merchant UI / Coil.
-                val rawReceiptPath = parsedOrder.receiptImageUrl.trim()
+                val orderId = parsedOrder.firestoreOrderId.ifBlank { doc.id }
+
+                // Receipt images may be stored as Firebase Storage paths (`orders/{orderId}/receipts/{file}`),
+                // direct download URLs, or signed URLs (which can expire). Always preserve `receiptStoragePath`
+                // on the entity so the UI can show loading/retry states instead of hiding the receipt.
+                val rawReceiptUrl = parsedOrder.receiptImageUrl.trim()
+                val rawReceiptPath = parsedOrder.receiptStoragePath.trim()
+                val cachedReceiptUrl = if (rawReceiptPath.isNotBlank()) {
+                    resolvedOrderStoragePhotoCache[rawReceiptPath]
+                        .orEmpty()
+                        .takeIf { FirebaseStorageManager.isValidDisplayableCaptainPhoto(it) }
+                        .orEmpty()
+                } else ""
                 val resolvedReceiptUrl = FirebaseStorageManager.resolveOrderImageForDisplay(
-                    rawPathOrUrl = rawReceiptPath,
-                    resolvedStorageUrl = resolvedOrderStoragePhotoCache[rawReceiptPath]
+                    rawPathOrUrl = rawReceiptUrl,
+                    resolvedStorageUrl = cachedReceiptUrl
                 )
-                if (rawReceiptPath.isNotBlank() && resolvedReceiptUrl.isBlank() &&
-                    !FirebaseStorageManager.isPlaceholderAvatarUrl(rawReceiptPath) &&
-                    !FirebaseStorageManager.isLocalDeviceUri(rawReceiptPath)
-                ) {
-                    unresolvedStoragePaths.add(rawReceiptPath)
+                if (rawReceiptPath.isNotBlank() && resolvedReceiptUrl.isBlank()) {
+                    unresolvedStoragePaths[rawReceiptPath] = orderId
                 }
-                val baseOrder = parsedOrder.copy(receiptImageUrl = resolvedReceiptUrl)
-                val captId = baseOrder.captainId?.trim().orEmpty()
-                val rawPhoto = baseOrder.captainPhotoUrl.trim()
-                val hasValidRemotePhoto = FirebaseStorageManager.isValidDisplayableCaptainPhoto(rawPhoto)
-                val isStoragePathCandidate = rawPhoto.isNotBlank() &&
-                    !hasValidRemotePhoto &&
-                    !FirebaseStorageManager.isPlaceholderAvatarUrl(rawPhoto) &&
-                    !FirebaseStorageManager.isLocalDeviceUri(rawPhoto)
-                val cachedResolvedPath = if (isStoragePathCandidate) {
-                    resolvedOrderStoragePhotoCache[rawPhoto]
+
+                val captId = parsedOrder.captainId?.trim().orEmpty()
+                val rawPhotoUrl = parsedOrder.captainPhotoUrl.trim()
+                val rawPhotoPath = parsedOrder.captainPhotoStoragePath.trim()
+                    .ifBlank { if (captId.isNotEmpty()) "captains/$captId/profile/profile.jpg" else "" }
+                val cachedResolvedPhotoPath = if (rawPhotoPath.isNotBlank()) {
+                    resolvedOrderStoragePhotoCache[rawPhotoPath]
                         .orEmpty()
                         .takeIf { FirebaseStorageManager.isValidDisplayableCaptainPhoto(it) }
                         .orEmpty()
                 } else ""
 
-                if (isStoragePathCandidate && cachedResolvedPath.isBlank()) {
-                    unresolvedStoragePaths.add(rawPhoto)
+                val baseOrder = parsedOrder.copy(
+                    receiptImageUrl = resolvedReceiptUrl,
+                    receiptStoragePath = rawReceiptPath,
+                    captainPhotoStoragePath = rawPhotoPath
+                )
+
+                if (rawPhotoPath.isNotBlank() &&
+                    !FirebaseStorageManager.isValidDisplayableCaptainPhoto(rawPhotoUrl) &&
+                    cachedResolvedPhotoPath.isBlank()
+                ) {
+                    unresolvedStoragePaths[rawPhotoPath] = orderId
                 }
 
                 if (captId.isNotEmpty()) {
+                    captainOrderIds.putIfAbsent(captId, orderId)
                     val cachedCaptain = captainInfoCache[captId]
                     val lastAttempt = captainLookupTimestampMs[captId] ?: 0L
-                    val canRefreshCaptain = (nowMs - lastAttempt) >= 12_000L
+                    val canRefreshCaptain = (nowMs - lastAttempt) >= 15_000L
 
                     if (cachedCaptain != null) {
                         val enrichedName = FirebaseStorageManager.selectAuthoritativeCaptainName(
@@ -1202,13 +1262,13 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                         )
                         val enrichedPhoto = FirebaseStorageManager.selectBestCaptainPhotoUrl(
                             captainDocPhotoUrl = cachedCaptain.photoUrl,
-                            resolvedOrderStorageUrl = cachedResolvedPath,
-                            orderDocPhotoUrl = rawPhoto
+                            resolvedOrderStorageUrl = cachedResolvedPhotoPath,
+                            orderDocPhotoUrl = rawPhotoUrl
                         )
 
                         val needsBetterCaptainData = !FirebaseStorageManager.isValidCaptainName(cachedCaptain.name) ||
                             cachedCaptain.phone.isBlank() ||
-                            !FirebaseStorageManager.isFirebaseStorageUrl(cachedCaptain.photoUrl)
+                            !FirebaseStorageManager.isValidDisplayableCaptainPhoto(cachedCaptain.photoUrl)
                         if (needsBetterCaptainData && canRefreshCaptain) {
                             missingCaptainIds.add(captId)
                         }
@@ -1221,8 +1281,8 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                     } else {
                         val immediatePhoto = FirebaseStorageManager.selectBestCaptainPhotoUrl(
                             captainDocPhotoUrl = null,
-                            resolvedOrderStorageUrl = cachedResolvedPath,
-                            orderDocPhotoUrl = rawPhoto
+                            resolvedOrderStorageUrl = cachedResolvedPhotoPath,
+                            orderDocPhotoUrl = rawPhotoUrl
                         )
                         if (canRefreshCaptain) {
                             missingCaptainIds.add(captId)
@@ -1230,7 +1290,6 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                         baseOrder.copy(captainPhotoUrl = immediatePhoto)
                     }
                 } else {
-                    val isAssignedByName = FirebaseStorageManager.isValidCaptainName(baseOrder.captainName)
                     val cleanPhone = baseOrder.captainPhone.trim()
                     val cachedByPhone = cleanPhone.takeIf { it.isNotBlank() }?.let { captainInfoByPhoneCache[it] }
                     val resolvedName = if (cachedByPhone != null) {
@@ -1242,18 +1301,9 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                     } else baseOrder.captainName
                     val resolvedPhoto = FirebaseStorageManager.selectBestCaptainPhotoUrl(
                         captainDocPhotoUrl = cachedByPhone?.photoUrl,
-                        resolvedOrderStorageUrl = cachedResolvedPath,
-                        orderDocPhotoUrl = rawPhoto
+                        resolvedOrderStorageUrl = cachedResolvedPhotoPath,
+                        orderDocPhotoUrl = rawPhotoUrl
                     )
-                    if ((isAssignedByName || cleanPhone.isNotBlank()) &&
-                        cleanPhone.isNotBlank() &&
-                        (cachedByPhone == null || !FirebaseStorageManager.isFirebaseStorageUrl(cachedByPhone.photoUrl))
-                    ) {
-                        val lastPhoneAttempt = captainLookupTimestampMs["phone:$cleanPhone"] ?: 0L
-                        if (nowMs - lastPhoneAttempt >= 12_000L) {
-                            captainsWithoutIdByPhone.add(cleanPhone)
-                        }
-                    }
                     baseOrder.copy(
                         captainId = baseOrder.captainId ?: cachedByPhone?.captainId?.takeIf { it.isNotBlank() },
                         captainName = resolvedName,
@@ -1287,7 +1337,8 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                 (order.status == "بانتظار تأكيد البيانات" || (order.customerDetailsSubmitted && !order.customerDetailsConfirmed && !order.customerDetailsRejected))
         }
         for (awaitingOrder in newlyAwaiting) {
-            val notifyKey = "${awaitingOrder.firestoreOrderId.ifBlank { awaitingOrder.id.toString() }}_${awaitingOrder.receiptImageUrl}_${awaitingOrder.customerPhone}"
+            val receiptIdentity = awaitingOrder.receiptStoragePath.ifBlank { awaitingOrder.receiptImageUrl }
+            val notifyKey = "${awaitingOrder.firestoreOrderId.ifBlank { awaitingOrder.id.toString() }}_${receiptIdentity}_${awaitingOrder.customerPhone}"
             if (notifiedAwaitingConfirmationKeys.add(notifyKey)) {
                 val timeStr = SimpleDateFormat("hh:mm a", Locale("ar")).format(Date())
                 val codeLabel = if (awaitingOrder.orderCode.isNotBlank()) "#${awaitingOrder.orderCode}" else "#${awaitingOrder.id}"
@@ -1300,8 +1351,12 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        if (missingCaptainIds.isNotEmpty() || unresolvedStoragePaths.isNotEmpty() || captainsWithoutIdByPhone.isNotEmpty()) {
-            fetchAndCacheCaptains(missingCaptainIds, unresolvedStoragePaths, captainsWithoutIdByPhone)
+        if (missingCaptainIds.isNotEmpty() || unresolvedStoragePaths.isNotEmpty()) {
+            fetchAndCacheCaptains(
+                captainIds = missingCaptainIds,
+                storagePathsToResolve = unresolvedStoragePaths,
+                captainOrderIds = captainOrderIds
+            )
         }
     }
 
@@ -1330,40 +1385,48 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    private suspend fun extractCaptainPhotoFromDoc(doc: DocumentSnapshot, vararg lookupIds: String): String {
-        val storagePathFields = listOf(
-            "profileImagePath", "profile_image_path", "personalImage", "personal_image",
-            "avatarUri", "storagePath", "profileStoragePath", "photoPath", "imagePath",
-            "avatarPath", "logoStoragePath"
+    private suspend fun extractCaptainPhotoFromDoc(
+        doc: DocumentSnapshot,
+        orderId: String? = null,
+        vararg lookupIds: String
+    ): String {
+        val media = FirebaseStorageManager.extractBestMediaReference(
+            urlCandidates = doc.getAllStrings(
+                "profileImageUrl", "profile_image_url", "photoUrl", "photo_url",
+                "driverPhotoUrl", "driver_photo_url", "captainPhotoUrl", "captain_photo_url",
+                "avatarUrl", "avatar_url", "imageUrl", "image_url", "logo", "logoUrl",
+                "profileImage", "profile_image", "profilePhoto", "profile_photo",
+                "photo", "image", "avatar", "picture", "profilePicture"
+            ),
+            pathCandidates = doc.getAllStrings(
+                "profileImagePath", "profile_image_path", "personalImage", "personal_image",
+                "avatarUri", "storagePath", "profileStoragePath", "photoPath", "imagePath",
+                "avatarPath", "logoStoragePath"
+            )
         )
-        val urlFields = listOf(
-            "profileImageUrl", "profile_image_url", "photoUrl", "photo_url",
-            "driverPhotoUrl", "driver_photo_url", "captainPhotoUrl", "captain_photo_url",
-            "avatarUrl", "avatar_url", "imageUrl", "image_url", "logo", "logoUrl",
-            "profileImage", "profile_image", "profilePhoto", "profile_photo",
-            "photo", "image", "avatar", "picture", "profilePicture"
-        )
 
-        val candidateValues = (storagePathFields + urlFields)
-            .mapNotNull { field -> doc.safeString(field)?.trim()?.takeIf { it.isNotEmpty() } }
-            .filter { !FirebaseStorageManager.isPlaceholderAvatarUrl(it) && !FirebaseStorageManager.isLocalDeviceUri(it) }
-
-        // 1. Direct Firebase Storage URL on the captain document wins immediately
-        candidateValues.firstOrNull { FirebaseStorageManager.isFirebaseStorageUrl(it) && FirebaseStorageManager.isRemoteHttpUrl(it) }
-            ?.let { return it }
-
-        // 2. Resolve relative Storage paths or `gs://` URLs via Firebase Storage SDK
-        val pathCandidates = candidateValues.filter {
-            !FirebaseStorageManager.isRemoteHttpUrl(it) || it.startsWith("gs://", ignoreCase = true)
+        // 1. Direct non-expired Firebase Storage / GCS URL wins immediately (zero extra Storage calls)
+        if (media.displayableUrl.isNotBlank() && FirebaseStorageManager.isFirebaseStorageUrl(media.displayableUrl)) {
+            return media.displayableUrl
         }
-        for (rawPath in pathCandidates) {
-            val resolved = FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(rawPath)
-            if (resolved.isNotBlank() && FirebaseStorageManager.isRemoteHttpUrl(resolved)) {
+
+        // 2. Resolve explicit or extracted Storage path with orderId authorization context
+        if (media.storagePath.isNotBlank()) {
+            val resolved = FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(
+                rawPathOrUrl = media.storagePath,
+                orderId = orderId
+            )
+            if (FirebaseStorageManager.isValidDisplayableCaptainPhoto(resolved)) {
                 return resolved
             }
         }
 
-        // 3. Search Firebase Storage folders (`captains/{id}/...`, etc.) for the captain's real uploaded photo
+        // 3. Fallback to any valid remote HTTP/HTTPS URL on the document
+        if (media.displayableUrl.isNotBlank()) {
+            return media.displayableUrl
+        }
+
+        // 4. Canonical Storage profile path (`captains/{id}/profile/profile.jpg`) — 1 call, no folder scan
         val distinctIds = (listOf(
             doc.id,
             doc.safeString("uid").orEmpty(),
@@ -1374,55 +1437,121 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             .distinct()
 
         for (id in distinctIds) {
-            val storageUrl = FirebaseStorageManager.findCaptainPhotoInStorage(id)
-            if (storageUrl.isNotBlank()) {
+            val storageUrl = FirebaseStorageManager.findCaptainPhotoInStorage(
+                captainId = id,
+                orderId = orderId
+            )
+            if (FirebaseStorageManager.isValidDisplayableCaptainPhoto(storageUrl)) {
                 return storageUrl
             }
         }
+        return ""
+    }
 
-        // 4. Fallback to any valid remote HTTP/HTTPS URL on the document
-        return candidateValues.firstOrNull { FirebaseStorageManager.isValidDisplayableCaptainPhoto(it) }.orEmpty()
+    /**
+     * Explicitly retries resolving an order's receipt or captain photo Storage path
+     * (bypassing cached/expired URLs) and refreshes order state cleanly.
+     */
+    fun retryOrderImageResolution(
+        orderId: String,
+        storagePath: String,
+        captainId: String = "",
+        onComplete: ((String) -> Unit)? = null
+    ) {
+        val cleanPath = FirebaseStorageManager.extractStoragePathFromUrl(storagePath)
+            .ifBlank { if (captainId.isNotBlank()) "captains/${captainId.trim()}/profile/profile.jpg" else "" }
+        if (cleanPath.isEmpty()) {
+            onComplete?.invoke("")
+            return
+        }
+        storagePathLookupTimestampMs.remove(cleanPath)
+        resolvedOrderStoragePhotoCache.remove(cleanPath)
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val resolved = try {
+                FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(
+                    rawPathOrUrl = cleanPath,
+                    orderId = orderId.trim().ifBlank { null },
+                    bypassCache = true
+                )
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                ""
+            }
+            if (FirebaseStorageManager.isValidDisplayableCaptainPhoto(resolved)) {
+                resolvedOrderStoragePhotoCache[cleanPath] = resolved
+                if (captainId.isNotBlank()) {
+                    val prev = captainInfoCache[captainId.trim()]
+                    if (prev != null) {
+                        captainInfoCache[captainId.trim()] = prev.copy(photoUrl = resolved)
+                    }
+                }
+                withContext(Dispatchers.Main) {
+                    val currentTracked = _trackedCaptainInfo.value
+                    if (currentTracked != null && captainId.isNotBlank() && currentTracked.captainId == captainId.trim()) {
+                        _trackedCaptainInfo.value = currentTracked.copy(photoUrl = resolved)
+                    }
+                    rebuildMergedFirestoreOrders()
+                }
+            }
+            withContext(Dispatchers.Main) {
+                onComplete?.invoke(resolved)
+            }
+        }
     }
 
     private fun fetchAndCacheCaptains(
         captainIds: Set<String>,
-        storagePathsToResolve: Set<String> = emptySet(),
-        captainPhonesToLookup: Set<String> = emptySet()
+        storagePathsToResolve: Map<String, String> = emptyMap(),
+        captainOrderIds: Map<String, String> = emptyMap()
     ) {
         val attemptTime = System.currentTimeMillis()
         val idsToQuery = captainIds.filter { id ->
             val prev = captainLookupTimestampMs[id] ?: 0L
-            attemptTime - prev >= 12_000L
+            attemptTime - prev >= 15_000L
         }
         idsToQuery.forEach { captainLookupTimestampMs[it] = attemptTime }
 
-        val phonesToQuery = captainPhonesToLookup.filter { phone ->
-            val prev = captainLookupTimestampMs["phone:$phone"] ?: 0L
-            attemptTime - prev >= 12_000L
+        val pathsToQuery = storagePathsToResolve.filter { (path, _) ->
+            val cached = resolvedOrderStoragePhotoCache[path]
+            if (FirebaseStorageManager.isValidDisplayableCaptainPhoto(cached)) return@filter false
+            val prev = storagePathLookupTimestampMs[path] ?: 0L
+            attemptTime - prev >= 15_000L
         }
-        phonesToQuery.forEach { captainLookupTimestampMs["phone:$it"] = attemptTime }
+        pathsToQuery.keys.forEach { storagePathLookupTimestampMs[it] = attemptTime }
 
-        if (idsToQuery.isEmpty() && storagePathsToResolve.isEmpty() && phonesToQuery.isEmpty()) return
+        if (idsToQuery.isEmpty() && pathsToQuery.isEmpty()) return
 
         viewModelScope.launch(Dispatchers.IO) {
             var updatedAny = false
-            val db = Firebase.firestore
+            val db = try {
+                Firebase.firestore
+            } catch (_: Exception) {
+                null
+            }
 
-            for (rawPath in storagePathsToResolve) {
+            for ((rawPath, orderId) in pathsToQuery) {
                 if (FirebaseStorageManager.isValidDisplayableCaptainPhoto(resolvedOrderStoragePhotoCache[rawPath])) continue
                 resolvedOrderStoragePhotoCache.remove(rawPath)
-                val resolved = FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(rawPath)
-                if (resolved.isNotBlank()) {
+                val resolved = FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(
+                    rawPathOrUrl = rawPath,
+                    orderId = orderId.ifBlank { null }
+                )
+                if (FirebaseStorageManager.isValidDisplayableCaptainPhoto(resolved)) {
                     resolvedOrderStoragePhotoCache[rawPath] = resolved
                     updatedAny = true
                 }
             }
 
             for (captId in idsToQuery) {
+                val orderId = captainOrderIds[captId]
                 try {
                     // Captain document IDs are Firebase Auth UIDs. Fetch only the assigned captain;
                     // never list/search the entire captains collection from a merchant account.
-                    val snap = try { db.collection("captains").document(captId).get().await() } catch (_: Exception) { null }
+                    val snap = if (db != null) {
+                        try { db.collection("captains").document(captId).get().await() } catch (_: Exception) { null }
+                    } else null
                     if (snap != null && snap.exists()) {
                         val name = snap.getAnyString(
                             "name", "fullName", "full_name", "driver_name", "driverName", "displayName", "captainName", "userName"
@@ -1430,7 +1559,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                         val phone = snap.getAnyString(
                             "phone", "phoneNumber", "phone_number", "mobile", "mobileNumber", "captainPhone", "driverPhone"
                         ) ?: ""
-                        val photo = extractCaptainPhotoFromDoc(snap, captId)
+                        val photo = extractCaptainPhotoFromDoc(snap, orderId = orderId, lookupIds = arrayOf(captId))
                         val info = CaptainLocationInfo(
                             captainId = captId,
                             name = name,
@@ -1444,9 +1573,12 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         if (previous != info) updatedAny = true
                     } else {
-                        val storagePhoto = FirebaseStorageManager.findCaptainPhotoInStorage(captId)
+                        val storagePhoto = FirebaseStorageManager.findCaptainPhotoInStorage(
+                            captainId = captId,
+                            orderId = orderId
+                        )
                         val previous = captainInfoCache[captId]
-                        if (storagePhoto.isNotBlank()) {
+                        if (FirebaseStorageManager.isValidDisplayableCaptainPhoto(storagePhoto)) {
                             captainInfoCache[captId] = CaptainLocationInfo(
                                 captainId = captId,
                                 name = previous?.name.orEmpty(),
@@ -1456,47 +1588,10 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                             updatedAny = true
                         }
                     }
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
                 } catch (e: Exception) {
-                    Log.w("OrderViewModel", "Could not fetch captain $captId info: ${e.message}")
-                }
-            }
-
-            for (phone in phonesToQuery) {
-                try {
-                    val phoneFields = listOf("phone", "phoneNumber", "mobile", "captainPhone")
-                    var snap: DocumentSnapshot? = null
-                    for (field in phoneFields) {
-                        snap = try {
-                            db.collection("captains")
-                                .whereEqualTo(field, phone)
-                                .limit(1)
-                                .get()
-                                .await()
-                                .documents
-                                .firstOrNull()
-                        } catch (_: Exception) { null }
-                        if (snap != null && snap.exists()) break
-                    }
-                    if (snap != null && snap.exists()) {
-                        val name = snap.getAnyString(
-                            "name", "fullName", "full_name", "driver_name", "driverName", "displayName", "captainName", "userName"
-                        ) ?: ""
-                        val resolvedPhone = snap.getAnyString(
-                            "phone", "phoneNumber", "phone_number", "mobile", "mobileNumber", "captainPhone", "driverPhone"
-                        ) ?: phone
-                        val photo = extractCaptainPhotoFromDoc(snap)
-                        val info = CaptainLocationInfo(
-                            captainId = snap.id,
-                            name = name,
-                            phone = resolvedPhone,
-                            photoUrl = photo
-                        )
-                        captainInfoByPhoneCache[phone] = info
-                        captainInfoCache[snap.id] = info
-                        updatedAny = true
-                    }
-                } catch (e: Exception) {
-                    Log.w("OrderViewModel", "Could not lookup captain by phone $phone: ${e.message}")
+                    Log.w("OrderViewModel", "Could not fetch captain $captId info: ${e.javaClass.simpleName}")
                 }
             }
 
@@ -1598,30 +1693,60 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             "captainPhone", "captain_phone", "driverPhone", "driver_phone",
             "captainMobile", "driverMobile", "captainPhoneNumber"
         ) ?: ""
-        val rawCaptPhoto = doc.getAnyString(
-            "captainPhotoUrl", "captain_photo_url", "captain_photo", "captainPhoto",
-            "driverPhotoUrl", "driver_photo_url", "driverPhoto", "driver_photo",
-            "captainImage", "captainImageUrl", "driverImage", "driverImageUrl",
-            "captainAvatar", "driverAvatar", "captainProfileImage", "driverProfileImage",
-            "captainLogo", "driverLogo", "captainStoragePath", "captainPhotoPath", "driverStoragePath",
-            "profileImageUrl", "profile_image_url", "photoUrl", "photo_url",
-            "avatarUrl", "avatar_url", "imageUrl", "image_url",
-            "profileImage", "profile_image", "profilePhoto", "profile_photo",
-            "profileImagePath", "profile_image_path", "personalImage", "avatarUri"
-        ) ?: ""
-        val captPhoto = if (
-            FirebaseStorageManager.isPlaceholderAvatarUrl(rawCaptPhoto) ||
-            FirebaseStorageManager.isLocalDeviceUri(rawCaptPhoto)
-        ) "" else rawCaptPhoto.trim()
+        val captainMedia = FirebaseStorageManager.extractBestMediaReference(
+            urlCandidates = doc.getAllStrings(
+                "captainPhotoUrl", "captain_photo_url", "captain_photo", "captainPhoto",
+                "driverPhotoUrl", "driver_photo_url", "driverPhoto", "driver_photo",
+                "captainImage", "captainImageUrl", "driverImage", "driverImageUrl",
+                "captainAvatar", "driverAvatar", "captainProfileImage", "driverProfileImage",
+                "captainLogo", "driverLogo",
+                "profileImageUrl", "profile_image_url", "photoUrl", "photo_url",
+                "avatarUrl", "avatar_url", "imageUrl", "image_url",
+                "profileImage", "profile_image", "profilePhoto", "profile_photo"
+            ) + doc.getNestedStrings(
+                "captain", "photoUrl", "profileImageUrl", "avatarUrl", "imageUrl"
+            ),
+            pathCandidates = doc.getAllStrings(
+                "captainPhotoPath", "captain_photo_path", "captainStoragePath",
+                "captain_storage_path", "driverStoragePath", "driverPhotoPath",
+                "profileImagePath", "profile_image_path", "personalImage", "personal_image", "avatarUri"
+            ) + doc.getNestedStrings(
+                "captain", "profileImagePath", "photoPath", "storagePath"
+            )
+        )
+        val captPhoto = captainMedia.displayableUrl
+        val captPhotoPath = captainMedia.storagePath
         val captEta = doc.getAnyString("estimatedArrival", "captainEta", "eta")
             ?: (if (captName != "في انتظار كابتن" && captName != "في انتظار قبول كابتن") "20 دقيقة" else "")
 
-        val receiptUrl = doc.getAnyString(
-            "receiptImageUrl", "receiptImagePath", "receipt_image_url", "receipt_image_path",
-            "receiptUrl", "receiptPath", "customerReceiptUrl", "invoiceImageUrl",
-            "receiptImage", "receipt_image", "receipt", "receiptPhotoUrl", "invoiceUrl",
-            "orderImageUrl", "orderImagePath"
-        ) ?: ""
+        val receiptMedia = FirebaseStorageManager.extractBestMediaReference(
+            urlCandidates = doc.getAllStrings(
+                "receiptImageUrl", "receipt_image_url", "receiptUrl", "receipt_url",
+                "customerReceiptUrl", "customer_receipt_url", "customerReceiptImageUrl", "customer_receipt_image_url",
+                "invoiceImageUrl", "invoice_image_url", "receiptImage", "receipt_image",
+                "receiptPhotoUrl", "receipt_photo_url", "invoiceUrl", "invoice_url",
+                "orderImageUrl", "order_image_url", "orderReceiptUrl", "order_receipt_url",
+                "deliveryReceiptUrl", "delivery_receipt_url", "proofImageUrl", "proof_image_url",
+                "receipt"
+            ) + doc.getNestedStrings(
+                "receipt", "url", "downloadUrl", "imageUrl", "receiptImageUrl"
+            ) + doc.getNestedStrings(
+                "customerDetails", "receiptImageUrl", "receiptUrl", "receiptImage"
+            ),
+            pathCandidates = doc.getAllStrings(
+                "receiptImagePath", "receipt_image_path", "receiptStoragePath", "receipt_storage_path",
+                "receiptPath", "receipt_path", "customerReceiptPath", "customer_receipt_path",
+                "receiptPhotoPath", "receipt_photo_path", "orderImagePath", "order_image_path",
+                "orderReceiptPath", "order_receipt_path", "invoiceImagePath", "invoice_image_path",
+                "deliveryReceiptPath", "delivery_receipt_path", "proofImagePath", "proof_image_path"
+            ) + doc.getNestedStrings(
+                "receipt", "storagePath", "path", "receiptImagePath"
+            ) + doc.getNestedStrings(
+                "customerDetails", "receiptImagePath", "receiptStoragePath", "receiptPath"
+            )
+        )
+        val receiptUrl = receiptMedia.displayableUrl
+        val receiptPath = receiptMedia.storagePath
 
         val custConfirmed = (doc.safeBoolean("customerDetailsConfirmed") == true) ||
             (doc.safeBoolean("merchantConfirmed") == true) ||
@@ -1640,6 +1765,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             (doc.safeBoolean("waitingMerchantConfirmation") == true) ||
             (doc.safeBoolean("waitingConfirmation") == true) ||
             receiptUrl.isNotBlank() ||
+            receiptPath.isNotBlank() ||
             initialMappedStatus == "بانتظار تأكيد البيانات" ||
             custConfirmed
 
@@ -1695,8 +1821,10 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             captainName = captName,
             captainPhone = captPhone,
             captainPhotoUrl = captPhoto,
+            captainPhotoStoragePath = captPhotoPath,
             estimatedArrival = captEta,
             receiptImageUrl = receiptUrl,
+            receiptStoragePath = receiptPath,
             customerDetailsSubmitted = custSubmitted,
             customerDetailsConfirmed = custConfirmed,
             customerDetailsRejected = custRejected,
@@ -3292,6 +3420,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         pendingCreatedOrders.clear()
         captainInfoByPhoneCache.clear()
         captainLookupTimestampMs.clear()
+        storagePathLookupTimestampMs.clear()
         resolvedOrderStoragePhotoCache.clear()
         notifiedAwaitingConfirmationKeys.clear()
         orderSubmissionInFlight.set(false)
