@@ -1234,9 +1234,17 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                         .orEmpty()
                 } else ""
 
+                // Keep the captain photo renderable when the order stores only its
+                // Firebase Storage path (the common post-migration representation).
+                val resolvedCaptainPhotoUrl = FirebaseStorageManager.resolveOrderImageForDisplay(
+                    rawPathOrUrl = rawPhotoUrl.ifBlank { rawPhotoPath },
+                    resolvedStorageUrl = cachedResolvedPhotoPath
+                )
+
                 val baseOrder = parsedOrder.copy(
                     receiptImageUrl = resolvedReceiptUrl,
                     receiptStoragePath = rawReceiptPath,
+                    captainPhotoUrl = resolvedCaptainPhotoUrl,
                     captainPhotoStoragePath = rawPhotoPath
                 )
 
