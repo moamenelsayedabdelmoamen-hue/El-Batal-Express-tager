@@ -7,6 +7,7 @@ import com.google.firebase.Firebase
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.firestore
+import com.google.firebase.functions.functions
 import com.google.firebase.storage.StorageMetadata
 import com.google.firebase.storage.storage
 import kotlinx.coroutines.Dispatchers
@@ -151,7 +152,30 @@ object FirebaseStorageManager {
         val trimmed = url.trim()
         return !isPlaceholderAvatarUrl(trimmed) &&
             !isLocalDeviceUri(trimmed) &&
+            !isExpiredGoogleSignedUrl(trimmed) &&
             isRemoteHttpUrl(trimmed)
+    }
+
+    private fun isExpiredGoogleSignedUrl(url: String): Boolean {
+        if (!url.contains("X-Goog-Expires=", ignoreCase = true)) return false
+        return try {
+            val params = url.substringAfter("?", "").split("&").associate {
+                it.substringBefore("=") to it.substringAfter("=", "")
+            }
+            val expiresSeconds = params.entries.firstOrNull {
+                it.key.equals("X-Goog-Expires", ignoreCase = true)
+            }?.value?.toLongOrNull() ?: return true
+            val date = params.entries.firstOrNull {
+                it.key.equals("X-Goog-Date", ignoreCase = true)
+            }?.value ?: return true
+            val start = java.time.LocalDateTime.parse(
+                date,
+                java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'")
+            ).toInstant(java.time.ZoneOffset.UTC).toEpochMilli()
+            System.currentTimeMillis() >= start + expiresSeconds * 1000L - 30_000L
+        } catch (_: Exception) {
+            true
+        }
     }
 
     /**
@@ -257,9 +281,10 @@ object FirebaseStorageManager {
             return@withContext trimmed
         }
         resolvedStorageUrlCache[trimmed]?.let { cached ->
-            if (cached.isNotBlank()) return@withContext cached
+            if (isValidDisplayableCaptainPhoto(cached)) return@withContext cached
+            resolvedStorageUrlCache.remove(trimmed)
         }
-        return@withContext try {
+        try {
             val storageRef = if (trimmed.startsWith("gs://", ignoreCase = true)) {
                 Firebase.storage.getReferenceFromUrl(trimmed)
             } else {
@@ -271,9 +296,28 @@ object FirebaseStorageManager {
             if (url.isNotBlank()) {
                 resolvedStorageUrlCache[trimmed] = url
             }
-            url
-        } catch (e: Exception) {
-            safeLogW("Could not resolve storage path '$trimmed': ${e.message}")
+            return@withContext url
+        } catch (storageError: Exception) {
+            safeLogW("Storage SDK could not resolve '$trimmed': ${storageError.message}; trying merchant-authorized URL")
+            try {
+                val response = kotlinx.coroutines.withTimeout(10_000L) {
+                    Firebase.functions("us-central1")
+                        .getHttpsCallable("getMerchantOrderImageUrl")
+                        .call(hashMapOf("storagePath" to trimmed))
+                        .await()
+                }
+                val result = response.data as? Map<*, *>
+                val signedUrl = result?.get("url") as? String
+                if (isValidDisplayableCaptainPhoto(signedUrl)) {
+                    return@withContext signedUrl
+                }
+                safeLogW("Authorized image URL callable returned no valid URL for '$trimmed'")
+            } catch (callableError: Exception) {
+                safeLogE(
+                    "Could not resolve private order image '$trimmed' via authorized fallback: ${callableError.message}",
+                    callableError
+                )
+            }
             ""
         }
     }
