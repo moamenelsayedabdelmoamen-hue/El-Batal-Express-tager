@@ -2877,8 +2877,10 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 recomputeSubscriptionState()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
-                Log.w("OrderViewModel", "Server subscription verification failed (will retry on reconnect): ${e.message}")
+                Log.e("OrderViewModel", "Server subscription verification failed (will retry on reconnect)", e)
                 isInitialSubscriptionCheckInProgress = false
                 if (!NetworkHelper.isOnline.value) {
                     hasVerifiedServerSubscriptionOnce = false
