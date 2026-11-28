@@ -307,7 +307,7 @@ object FirebaseStorageManager {
                 }
                 val result = response.data as? Map<*, *>
                 val signedUrl = result?.get("url") as? String
-                if (isValidDisplayableCaptainPhoto(signedUrl)) {
+                if (signedUrl != null && isValidDisplayableCaptainPhoto(signedUrl)) {
                     return@withContext signedUrl
                 }
                 safeLogW("Authorized image URL callable returned no valid URL for '$trimmed'")
