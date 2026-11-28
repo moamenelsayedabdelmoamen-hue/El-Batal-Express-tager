@@ -75,6 +75,34 @@ class FirebaseStorageMigrationTest {
     }
 
     @Test
+    fun testOrderReceiptStoragePathMustResolveBeforeDisplay() {
+        val receiptPath = "orders/order_586739/receipts/captain_receipt.jpg"
+        val downloadUrl =
+            "https://firebasestorage.googleapis.com/v0/b/el-batal-express-956ae.firebasestorage.app/o/orders%2Forder_586739%2Freceipts%2Fcaptain_receipt.jpg?alt=media&token=test"
+
+        assertEquals(
+            "A raw Firebase Storage object path must never be passed to the image renderer",
+            "",
+            FirebaseStorageManager.resolveOrderImageForDisplay(receiptPath, null)
+        )
+        assertEquals(
+            "The resolved Firebase Storage download URL must be displayed",
+            downloadUrl,
+            FirebaseStorageManager.resolveOrderImageForDisplay(receiptPath, downloadUrl)
+        )
+        assertEquals(
+            "Existing direct HTTPS receipt URLs must remain compatible",
+            downloadUrl,
+            FirebaseStorageManager.resolveOrderImageForDisplay(downloadUrl, null)
+        )
+        assertEquals(
+            "Local device URIs must never be rendered as cloud order images",
+            "",
+            FirebaseStorageManager.resolveOrderImageForDisplay("content://media/receipt/1", null)
+        )
+    }
+
+    @Test
     fun testLegacyExternalImagesContinueToDisplayWithoutAutoDeletion() {
         val legacyExternalUrl = "https://cdn.legacy-host.example.com/merchant_old_logo.png"
 

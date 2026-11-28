@@ -1148,7 +1148,22 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
 
         val mappedOrders = sortedDocs.mapNotNull { doc ->
             try {
-                val baseOrder = mapDocToOrder(doc)
+                val parsedOrder = mapDocToOrder(doc)
+                // Receipt images are uploaded by the Captain app as Storage paths
+                // (orders/{orderId}/receipts/{file}), not public HTTP URLs. Resolve those
+                // paths before exposing them to the merchant UI / Coil.
+                val rawReceiptPath = parsedOrder.receiptImageUrl.trim()
+                val resolvedReceiptUrl = FirebaseStorageManager.resolveOrderImageForDisplay(
+                    rawPathOrUrl = rawReceiptPath,
+                    resolvedStorageUrl = resolvedOrderStoragePhotoCache[rawReceiptPath]
+                )
+                if (rawReceiptPath.isNotBlank() && resolvedReceiptUrl.isBlank() &&
+                    !FirebaseStorageManager.isPlaceholderAvatarUrl(rawReceiptPath) &&
+                    !FirebaseStorageManager.isLocalDeviceUri(rawReceiptPath)
+                ) {
+                    unresolvedStoragePaths.add(rawReceiptPath)
+                }
+                val baseOrder = parsedOrder.copy(receiptImageUrl = resolvedReceiptUrl)
                 val captId = baseOrder.captainId?.trim().orEmpty()
                 val rawPhoto = baseOrder.captainPhotoUrl.trim()
                 val hasValidRemotePhoto = FirebaseStorageManager.isValidDisplayableCaptainPhoto(rawPhoto)
@@ -1311,7 +1326,8 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun extractCaptainPhotoFromDoc(doc: DocumentSnapshot, vararg lookupIds: String): String {
         val storagePathFields = listOf(
-            "profileImagePath", "storagePath", "profileStoragePath", "photoPath", "imagePath", "avatarPath", "logoStoragePath"
+            "profileImagePath", "personalImage", "avatarUri", "storagePath",
+            "profileStoragePath", "photoPath", "imagePath", "avatarPath", "logoStoragePath"
         )
         val urlFields = listOf(
             "profileImageUrl", "photoUrl", "driverPhotoUrl", "captainPhotoUrl",
@@ -1577,7 +1593,8 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             "driverPhotoUrl", "driver_photo_url", "driverPhoto", "driver_photo",
             "captainImage", "captainImageUrl", "driverImage", "driverImageUrl",
             "captainAvatar", "driverAvatar", "captainProfileImage", "driverProfileImage",
-            "captainLogo", "driverLogo", "captainStoragePath", "captainPhotoPath", "driverStoragePath"
+            "captainLogo", "driverLogo", "captainStoragePath", "captainPhotoPath", "driverStoragePath",
+            "profileImagePath", "personalImage", "avatarUri"
         ) ?: ""
         val captPhoto = if (
             FirebaseStorageManager.isPlaceholderAvatarUrl(rawCaptPhoto) ||
@@ -1587,9 +1604,10 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             ?: (if (captName != "في انتظار كابتن" && captName != "في انتظار قبول كابتن") "20 دقيقة" else "")
 
         val receiptUrl = doc.getAnyString(
-            "receiptImageUrl", "receiptUrl", "customerReceiptUrl",
-            "invoiceImageUrl", "receiptImage", "receipt_image",
-            "receipt", "receiptPhotoUrl", "invoiceUrl", "orderImageUrl"
+            "receiptImageUrl", "receiptImagePath", "receipt_image_url", "receipt_image_path",
+            "receiptUrl", "receiptPath", "customerReceiptUrl", "invoiceImageUrl",
+            "receiptImage", "receipt_image", "receipt", "receiptPhotoUrl", "invoiceUrl",
+            "orderImageUrl", "orderImagePath"
         ) ?: ""
 
         val custConfirmed = (doc.safeBoolean("customerDetailsConfirmed") == true) ||

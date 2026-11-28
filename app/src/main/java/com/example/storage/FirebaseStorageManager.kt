@@ -155,6 +155,22 @@ object FirebaseStorageManager {
     }
 
     /**
+     * Returns only a renderable remote URL for an order image. Order receipt fields may
+     * contain Firebase Storage object paths; callers must resolve those paths first.
+     * Never pass a raw Storage path or a local device URI to Coil.
+     */
+    fun resolveOrderImageForDisplay(
+        rawPathOrUrl: String?,
+        resolvedStorageUrl: String?
+    ): String {
+        val raw = rawPathOrUrl?.trim().orEmpty()
+        val resolved = resolvedStorageUrl?.trim().orEmpty()
+        if (isValidDisplayableCaptainPhoto(resolved)) return resolved
+        if (isValidDisplayableCaptainPhoto(raw)) return raw
+        return ""
+    }
+
+    /**
      * Selects the best captain photo URL, strictly preferring authentic Firebase Storage URLs
      * over generic remote URLs, and always preferring authoritative captain DB/Storage records
      * over potentially stale or placeholder values on the order document.
