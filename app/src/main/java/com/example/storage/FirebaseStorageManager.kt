@@ -168,10 +168,9 @@ object FirebaseStorageManager {
             val date = params.entries.firstOrNull {
                 it.key.equals("X-Goog-Date", ignoreCase = true)
             }?.value ?: return true
-            val start = java.time.LocalDateTime.parse(
-                date,
-                java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'")
-            ).toInstant(java.time.ZoneOffset.UTC).toEpochMilli()
+            val formatter = java.text.SimpleDateFormat("yyyyMMdd'T'HHmmss'Z'", java.util.Locale.US)
+            formatter.timeZone = java.util.TimeZone.getTimeZone("UTC")
+            val start = formatter.parse(date)?.time ?: return true
             System.currentTimeMillis() >= start + expiresSeconds * 1000L - 30_000L
         } catch (_: Exception) {
             true
