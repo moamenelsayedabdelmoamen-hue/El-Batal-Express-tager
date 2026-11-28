@@ -21,9 +21,18 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - name: Verify merchant Firebase configuration
+      - name: Prepare and verify merchant Firebase configuration
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
-          test -s app/google-services.json
+          if [ ! -s app/google-services.json ]; then
+            if [ -z "$GOOGLE_SERVICES_JSON_BASE64" ]; then
+              echo "::error::Missing app/google-services.json. Add the base64-encoded Firebase config as the GOOGLE_SERVICES_JSON_BASE64 Actions secret."
+              exit 1
+            fi
+            mkdir -p app
+            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > app/google-services.json
+          fi
           node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync("app/google-services.json","utf8")); const p=c.client?.find(x=>x.client_info?.android_client_info?.package_name==="com.aistudio.elbatal.xydbca"); if(!p) { console.error("No Firebase Android client matches com.aistudio.elbatal.xydbca"); process.exit(1); } if(c.project_info?.project_id!=="el-batal-express-956ae") { console.error("Unexpected Firebase project"); process.exit(1); } console.log("Firebase config matches merchant applicationId and project.");'
       # Robolectric SDK 36 requires Java 21; app compilation remains compatible.
       - uses: actions/setup-java@v4
