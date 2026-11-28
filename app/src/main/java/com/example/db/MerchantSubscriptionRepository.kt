@@ -52,6 +52,7 @@ private fun subscriptionVerificationErrorCode(error: Exception): String = when (
     is FirebaseFunctionsException -> error.code.name
     is FirebaseFirestoreException -> error.code.name
     is java.io.IOException -> "NETWORK_ERROR"
+    is IllegalStateException -> "INVALID_RESPONSE"
     else -> error.javaClass.simpleName.ifBlank { "UNKNOWN_ERROR" }
 }
 
@@ -70,6 +71,8 @@ private fun subscriptionVerificationErrorMessage(code: String?): String = when (
         "تم تجاوز الحد المسموح لطلبات الخادم مؤقتاً. انتظر قليلاً ثم أعد المحاولة."
     "NOT_FOUND" ->
         "لم يتم العثور على خدمة التحقق المطلوبة على الخادم. تحقق من نشر Cloud Functions."
+    "INVALID_RESPONSE" ->
+        "وصل رد غير صالح من خدمة التحقق. تحقق من إصدار Cloud Functions المنشور وتوافقه مع التطبيق."
     else ->
         "تعذر التحقق من حالة الاشتراك مع السيرفر. رمز التشخيص: ${code ?: "UNKNOWN_ERROR"}."
 }
@@ -986,7 +989,6 @@ class MerchantSubscriptionRepository(
         var callableSnapshot: RawSubscriptionSnapshot? = null
         var callableActiveCount: Int? = null
         var verified = false
-        var lastError: String? = null
         var lastErrorCode: String? = null
         var lastErrorSource: String? = null
 
@@ -999,21 +1001,22 @@ class MerchantSubscriptionRepository(
                     payload = hashMapOf("merchantId" to uid)
                 )
                 val dataMap = rawData as? Map<*, *>
-                if (dataMap != null) {
-                    callableSnapshot = SubscriptionSyncResolver.fromServerCallableMap(dataMap)
-                    callableActiveCount = (dataMap["activeCaptainsCount"] as? Number)?.toInt()
-                    verified = true
+                if (dataMap == null) {
+                    throw IllegalStateException("getMerchantSubscription returned a non-map response")
                 }
+                callableSnapshot = SubscriptionSyncResolver.fromServerCallableMap(dataMap)
+                callableActiveCount = (dataMap["activeCaptainsCount"] as? Number)?.toInt()
+                verified = true
             } catch (e: Exception) {
                 lastErrorCode = subscriptionVerificationErrorCode(e)
                 lastErrorSource = "Cloud Function getMerchantSubscription"
-                lastError = e.message
                 Log.e(TAG, "getMerchantSubscription failed [${lastErrorCode}]; falling back to Firestore Source.SERVER", e)
             }
         }
 
         var serverSubSnap: DocumentSnapshot? = null
         var serverSubQueryDocs: List<RawSubscriptionSnapshot> = emptyList()
+        var subscriptionQueryReadSucceeded = false
         var serverMerchSnap: DocumentSnapshot? = null
         try {
             // The callable already reads subscriptions/{uid} from the server. Reuse
@@ -1026,7 +1029,6 @@ class MerchantSubscriptionRepository(
                     if (lastErrorCode == null) {
                         lastErrorCode = subscriptionVerificationErrorCode(e)
                         lastErrorSource = "Firestore subscriptions/$uid"
-                        lastError = e.message
                     }
                     null
                 }
@@ -1034,18 +1036,17 @@ class MerchantSubscriptionRepository(
                 null
             }
             serverSubQueryDocs = try {
-                Firebase.firestore.collection("subscriptions")
+                val querySnapshot = Firebase.firestore.collection("subscriptions")
                     .whereEqualTo("merchantId", uid)
                     .get(Source.SERVER)
                     .await()
-                    .documents
-                    .map { SubscriptionSyncResolver.fromFirestoreSnapshot(it) }
+                subscriptionQueryReadSucceeded = true
+                querySnapshot.documents.map { SubscriptionSyncResolver.fromFirestoreSnapshot(it) }
             } catch (e: Exception) {
                 Log.e(TAG, "Source.SERVER query subscriptions where merchantId=$uid failed", e)
                 if (lastErrorCode == null) {
                     lastErrorCode = subscriptionVerificationErrorCode(e)
                     lastErrorSource = "Firestore subscriptions query"
-                    lastError = e.message
                 }
                 emptyList()
             }
@@ -1060,7 +1061,7 @@ class MerchantSubscriptionRepository(
                 }
                 null
             }
-            if (serverSubSnap != null || serverSubQueryDocs.isNotEmpty() || serverMerchSnap != null) {
+            if (callableSnapshot != null || serverSubSnap != null || subscriptionQueryReadSucceeded || serverMerchSnap != null) {
                 verified = true
             }
         } catch (e: Exception) {
