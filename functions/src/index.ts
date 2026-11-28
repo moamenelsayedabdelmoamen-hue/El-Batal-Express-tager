@@ -456,7 +456,7 @@ export async function runAutoDispatch(
       id: doc.id,
       name: data.name || data.captainName || "الكابتن",
       phone: data.phone || data.phoneNumber || "",
-      profileImageUrl: data.profileImageUrl || data.photoUrl || "",
+      profileImageUrl: data.profileImageUrl || data.photoUrl || data.profileImagePath || data.personalImage || data.avatarUri || "",
       fcmToken: data.fcmToken,
       distanceKm: distanceKm
     });
