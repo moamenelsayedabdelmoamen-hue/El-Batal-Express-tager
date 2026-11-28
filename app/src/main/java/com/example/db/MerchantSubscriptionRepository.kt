@@ -1007,6 +1007,8 @@ class MerchantSubscriptionRepository(
                 callableSnapshot = SubscriptionSyncResolver.fromServerCallableMap(dataMap)
                 callableActiveCount = (dataMap["activeCaptainsCount"] as? Number)?.toInt()
                 verified = true
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 lastErrorCode = subscriptionVerificationErrorCode(e)
                 lastErrorSource = "Cloud Function getMerchantSubscription"
@@ -1024,7 +1026,9 @@ class MerchantSubscriptionRepository(
             serverSubSnap = if (callableSnapshot == null) {
                 try {
                     Firebase.firestore.collection("subscriptions").document(uid).get(Source.SERVER).await()
-                } catch (e: Exception) {
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
                     Log.e(TAG, "Source.SERVER read subscriptions/$uid failed", e)
                     if (lastErrorCode == null) {
                         lastErrorCode = subscriptionVerificationErrorCode(e)
@@ -1042,6 +1046,8 @@ class MerchantSubscriptionRepository(
                     .await()
                 subscriptionQueryReadSucceeded = true
                 querySnapshot.documents.map { SubscriptionSyncResolver.fromFirestoreSnapshot(it) }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Source.SERVER query subscriptions where merchantId=$uid failed", e)
                 if (lastErrorCode == null) {
@@ -1052,6 +1058,8 @@ class MerchantSubscriptionRepository(
             }
             serverMerchSnap = try {
                 Firebase.firestore.collection("merchants").document(uid).get(Source.SERVER).await()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Source.SERVER read merchants/$uid failed", e)
                 if (lastErrorCode == null) {
@@ -1063,7 +1071,9 @@ class MerchantSubscriptionRepository(
             if (callableSnapshot != null || serverSubSnap != null || subscriptionQueryReadSucceeded || serverMerchSnap != null) {
                 verified = true
             }
-        } catch (e: Exception) {
+        } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
             Log.e(TAG, "Firestore Source.SERVER subscription read failed", e)
             if (lastErrorCode == null) {
                 lastErrorCode = subscriptionVerificationErrorCode(e)
