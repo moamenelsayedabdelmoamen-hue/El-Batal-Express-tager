@@ -1057,7 +1057,6 @@ class MerchantSubscriptionRepository(
                 if (lastErrorCode == null) {
                     lastErrorCode = subscriptionVerificationErrorCode(e)
                     lastErrorSource = "Firestore merchants/$uid"
-                    lastError = e.message
                 }
                 null
             }
@@ -1069,7 +1068,6 @@ class MerchantSubscriptionRepository(
             if (lastErrorCode == null) {
                 lastErrorCode = subscriptionVerificationErrorCode(e)
                 lastErrorSource = "Firestore Source.SERVER"
-                lastError = e.message
             }
         }
 
