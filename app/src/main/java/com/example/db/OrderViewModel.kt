@@ -1153,13 +1153,10 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                 // (orders/{orderId}/receipts/{file}), not public HTTP URLs. Resolve those
                 // paths before exposing them to the merchant UI / Coil.
                 val rawReceiptPath = parsedOrder.receiptImageUrl.trim()
-                val resolvedReceiptUrl = when {
-                    rawReceiptPath.isBlank() -> ""
-                    FirebaseStorageManager.isValidDisplayableCaptainPhoto(rawReceiptPath) -> rawReceiptPath
-                    FirebaseStorageManager.isPlaceholderAvatarUrl(rawReceiptPath) ||
-                        FirebaseStorageManager.isLocalDeviceUri(rawReceiptPath) -> ""
-                    else -> resolvedOrderStoragePhotoCache[rawReceiptPath].orEmpty()
-                }
+                val resolvedReceiptUrl = FirebaseStorageManager.resolveOrderImageForDisplay(
+                    rawPathOrUrl = rawReceiptPath,
+                    resolvedStorageUrl = resolvedOrderStoragePhotoCache[rawReceiptPath]
+                )
                 if (rawReceiptPath.isNotBlank() && resolvedReceiptUrl.isBlank() &&
                     !FirebaseStorageManager.isPlaceholderAvatarUrl(rawReceiptPath) &&
                     !FirebaseStorageManager.isLocalDeviceUri(rawReceiptPath)
