@@ -1172,7 +1172,10 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                     !FirebaseStorageManager.isPlaceholderAvatarUrl(rawPhoto) &&
                     !FirebaseStorageManager.isLocalDeviceUri(rawPhoto)
                 val cachedResolvedPath = if (isStoragePathCandidate) {
-                    resolvedOrderStoragePhotoCache[rawPhoto].orEmpty()
+                    resolvedOrderStoragePhotoCache[rawPhoto]
+                        .orEmpty()
+                        .takeIf { FirebaseStorageManager.isValidDisplayableCaptainPhoto(it) }
+                        .orEmpty()
                 } else ""
 
                 if (isStoragePathCandidate && cachedResolvedPath.isBlank()) {
@@ -1400,7 +1403,8 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             val db = Firebase.firestore
 
             for (rawPath in storagePathsToResolve) {
-                if (resolvedOrderStoragePhotoCache[rawPath]?.isNotBlank() == true) continue
+                if (FirebaseStorageManager.isValidDisplayableCaptainPhoto(resolvedOrderStoragePhotoCache[rawPath])) continue
+                resolvedOrderStoragePhotoCache.remove(rawPath)
                 val resolved = FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(rawPath)
                 if (resolved.isNotBlank()) {
                     resolvedOrderStoragePhotoCache[rawPath] = resolved
