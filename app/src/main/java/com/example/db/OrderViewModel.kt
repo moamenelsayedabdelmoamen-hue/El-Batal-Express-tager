@@ -2870,6 +2870,11 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                 } else if (!hasVerifiedServerSubscriptionOnce) {
                     latestSubscriptionServerError = result.errorMessage
                         ?: "تعذر التحقق من حالة الاشتراك مع السيرفر. يرجى المحاولة مرة أخرى."
+                    Log.e(
+                        "OrderViewModel",
+                        "Subscription verification failed [${result.errorCode ?: "UNKNOWN_ERROR"}] " +
+                            "at ${result.errorSource ?: "unknown source"}: ${result.errorMessage}"
+                    )
                 }
                 recomputeSubscriptionState()
             } catch (e: Exception) {
