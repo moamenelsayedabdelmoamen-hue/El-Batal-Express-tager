@@ -259,4 +259,21 @@ class FirebaseStorageMigrationTest {
         assertFalse(FirebaseStorageManager.isLocalDeviceUri(syncedProfileOnDeviceB.photoUrl))
         assertEquals(storagePath, syncedProfileOnDeviceB.storagePath)
     }
+    @Test
+    fun testExpiredSignedOrderImageUrlIsRejectedAndRefreshed() {
+        val expiredSignedUrl = "https://storage.googleapis.com/bucket/object?X-Goog-Date=20200101T000000Z&X-Goog-Expires=900&X-Goog-Signature=test"
+        val stillValidSignedUrl = "https://storage.googleapis.com/bucket/object?X-Goog-Date=20990101T000000Z&X-Goog-Expires=900&X-Goog-Signature=test"
+
+        assertFalse(FirebaseStorageManager.isValidDisplayableCaptainPhoto(expiredSignedUrl))
+        assertTrue(FirebaseStorageManager.isValidDisplayableCaptainPhoto(stillValidSignedUrl))
+        assertEquals(
+            "",
+            FirebaseStorageManager.resolveOrderImageForDisplay("orders/order_1/receipts/receipt.jpg", expiredSignedUrl)
+        )
+        assertEquals(
+            stillValidSignedUrl,
+            FirebaseStorageManager.resolveOrderImageForDisplay("orders/order_1/receipts/receipt.jpg", stillValidSignedUrl)
+        )
+    }
+
 }
