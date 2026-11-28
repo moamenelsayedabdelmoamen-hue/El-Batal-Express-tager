@@ -38,8 +38,44 @@ data class ServerSubscriptionFetchResult(
     val merchantDocument: DocumentSnapshot? = null,
     val activeCaptainsCount: Int? = null,
     val verifiedFromServer: Boolean = false,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val errorCode: String? = null,
+    val errorSource: String? = null
 )
+
+
+/**
+ * Converts Firebase failures into stable diagnostic codes. Raw exception messages are logged only;
+ * user-facing messages remain actionable and do not expose backend details.
+ */
+private fun subscriptionVerificationErrorCode(error: Exception): String = when (error) {
+    is FirebaseFunctionsException -> error.code.name
+    is FirebaseFirestoreException -> error.code.name
+    is java.io.IOException -> "NETWORK_ERROR"
+    is IllegalStateException -> "INVALID_RESPONSE"
+    else -> error.javaClass.simpleName.ifBlank { "UNKNOWN_ERROR" }
+}
+
+private fun subscriptionVerificationErrorMessage(code: String?): String = when (code) {
+    "PERMISSION_DENIED" ->
+        "رفض Firebase صلاحية قراءة بيانات الاشتراك. تحقق من Firestore Rules وهوية حساب التاجر."
+    "UNAUTHENTICATED" ->
+        "انتهت جلسة تسجيل الدخول أو تعذر إثبات هوية الحساب. سجّل الدخول مجدداً."
+    "FAILED_PRECONDITION" ->
+        "الخادم رفض التحقق بسبب شرط غير مستوفى، مثل عدم تأكيد البريد الإلكتروني."
+    "UNAVAILABLE", "NETWORK_ERROR" ->
+        "خدمة الاشتراكات غير متاحة حالياً أو يوجد انقطاع بالإنترنت. أعد المحاولة عند عودة الاتصال."
+    "DEADLINE_EXCEEDED" ->
+        "استغرق الخادم وقتاً أطول من المسموح للتحقق من الاشتراك. أعد المحاولة."
+    "RESOURCE_EXHAUSTED" ->
+        "تم تجاوز الحد المسموح لطلبات الخادم مؤقتاً. انتظر قليلاً ثم أعد المحاولة."
+    "NOT_FOUND" ->
+        "لم يتم العثور على خدمة التحقق المطلوبة على الخادم. تحقق من نشر Cloud Functions."
+    "INVALID_RESPONSE" ->
+        "وصل رد غير صالح من خدمة التحقق. تحقق من إصدار Cloud Functions المنشور وتوافقه مع التطبيق."
+    else ->
+        "تعذر التحقق من حالة الاشتراك مع السيرفر. رمز التشخيص: ${code ?: "UNKNOWN_ERROR"}."
+}
 
 data class ServerSubscriptionValidationResult(
     val allowed: Boolean,
@@ -953,7 +989,8 @@ class MerchantSubscriptionRepository(
         var callableSnapshot: RawSubscriptionSnapshot? = null
         var callableActiveCount: Int? = null
         var verified = false
-        var lastError: String? = null
+        var lastErrorCode: String? = null
+        var lastErrorSource: String? = null
 
         val currentUser = Firebase.auth.currentUser
         if (currentUser != null && currentUser.uid == uid && currentUser.isEmailVerified) {
@@ -964,19 +1001,24 @@ class MerchantSubscriptionRepository(
                     payload = hashMapOf("merchantId" to uid)
                 )
                 val dataMap = rawData as? Map<*, *>
-                if (dataMap != null) {
-                    callableSnapshot = SubscriptionSyncResolver.fromServerCallableMap(dataMap)
-                    callableActiveCount = (dataMap["activeCaptainsCount"] as? Number)?.toInt()
-                    verified = true
+                if (dataMap == null) {
+                    throw IllegalStateException("getMerchantSubscription returned a non-map response")
                 }
+                callableSnapshot = SubscriptionSyncResolver.fromServerCallableMap(dataMap)
+                callableActiveCount = (dataMap["activeCaptainsCount"] as? Number)?.toInt()
+                verified = true
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
-                Log.w(TAG, "getMerchantSubscription callable fallback to Firestore Source.SERVER: ${e.message}")
-                lastError = e.localizedMessage ?: e.message
+                lastErrorCode = subscriptionVerificationErrorCode(e)
+                lastErrorSource = "Cloud Function getMerchantSubscription"
+                Log.e(TAG, "getMerchantSubscription failed [${lastErrorCode}]; falling back to Firestore Source.SERVER", e)
             }
         }
 
         var serverSubSnap: DocumentSnapshot? = null
         var serverSubQueryDocs: List<RawSubscriptionSnapshot> = emptyList()
+        var subscriptionQueryReadSucceeded = false
         var serverMerchSnap: DocumentSnapshot? = null
         try {
             // The callable already reads subscriptions/{uid} from the server. Reuse
@@ -984,39 +1026,59 @@ class MerchantSubscriptionRepository(
             serverSubSnap = if (callableSnapshot == null) {
                 try {
                     Firebase.firestore.collection("subscriptions").document(uid).get(Source.SERVER).await()
-                } catch (e: Exception) {
-                    Log.w(TAG, "Source.SERVER read subscriptions/$uid failed: ${e.message}")
-                    if (lastError == null) lastError = e.localizedMessage ?: e.message
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                    Log.e(TAG, "Source.SERVER read subscriptions/$uid failed", e)
+                    if (lastErrorCode == null) {
+                        lastErrorCode = subscriptionVerificationErrorCode(e)
+                        lastErrorSource = "Firestore subscriptions/$uid"
+                    }
                     null
                 }
             } else {
                 null
             }
             serverSubQueryDocs = try {
-                Firebase.firestore.collection("subscriptions")
+                val querySnapshot = Firebase.firestore.collection("subscriptions")
                     .whereEqualTo("merchantId", uid)
                     .get(Source.SERVER)
                     .await()
-                    .documents
-                    .map { SubscriptionSyncResolver.fromFirestoreSnapshot(it) }
+                subscriptionQueryReadSucceeded = true
+                querySnapshot.documents.map { SubscriptionSyncResolver.fromFirestoreSnapshot(it) }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
-                Log.w(TAG, "Source.SERVER query subscriptions where merchantId=$uid failed: ${e.message}")
-                if (lastError == null) lastError = e.localizedMessage ?: e.message
+                Log.e(TAG, "Source.SERVER query subscriptions where merchantId=$uid failed", e)
+                if (lastErrorCode == null) {
+                    lastErrorCode = subscriptionVerificationErrorCode(e)
+                    lastErrorSource = "Firestore subscriptions query"
+                }
                 emptyList()
             }
             serverMerchSnap = try {
                 Firebase.firestore.collection("merchants").document(uid).get(Source.SERVER).await()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
-                Log.w(TAG, "Source.SERVER read merchants/$uid failed: ${e.message}")
-                if (lastError == null) lastError = e.localizedMessage ?: e.message
+                Log.e(TAG, "Source.SERVER read merchants/$uid failed", e)
+                if (lastErrorCode == null) {
+                    lastErrorCode = subscriptionVerificationErrorCode(e)
+                    lastErrorSource = "Firestore merchants/$uid"
+                }
                 null
             }
-            if (serverSubSnap != null || serverSubQueryDocs.isNotEmpty() || serverMerchSnap != null) {
+            if (callableSnapshot != null || serverSubSnap != null || subscriptionQueryReadSucceeded || serverMerchSnap != null) {
                 verified = true
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "Firestore Source.SERVER subscription read failed: ${e.message}")
-            if (lastError == null) lastError = e.localizedMessage ?: e.message
+        } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+            Log.e(TAG, "Firestore Source.SERVER subscription read failed", e)
+            if (lastErrorCode == null) {
+                lastErrorCode = subscriptionVerificationErrorCode(e)
+                lastErrorSource = "Firestore Source.SERVER"
+            }
         }
 
         val canonicalFirestoreSub = callableSnapshot
@@ -1054,11 +1116,9 @@ class MerchantSubscriptionRepository(
             merchantDocument = serverMerchSnap,
             activeCaptainsCount = callableActiveCount,
             verifiedFromServer = verified,
-            errorMessage = if (!verified) {
-                "تعذر التحقق من حالة الاشتراك مع السيرفر. يرجى التحقق من الاتصال والمحاولة مرة أخرى."
-            } else {
-                null
-            }
+            errorMessage = if (!verified) subscriptionVerificationErrorMessage(lastErrorCode) else null,
+            errorCode = if (!verified) lastErrorCode ?: "UNKNOWN_ERROR" else null,
+            errorSource = if (!verified) lastErrorSource else null
         )
     }
 

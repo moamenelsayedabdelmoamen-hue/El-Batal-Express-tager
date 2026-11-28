@@ -2870,10 +2870,17 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                 } else if (!hasVerifiedServerSubscriptionOnce) {
                     latestSubscriptionServerError = result.errorMessage
                         ?: "تعذر التحقق من حالة الاشتراك مع السيرفر. يرجى المحاولة مرة أخرى."
+                    Log.e(
+                        "OrderViewModel",
+                        "Subscription verification failed [${result.errorCode ?: "UNKNOWN_ERROR"}] " +
+                            "at ${result.errorSource ?: "unknown source"}: ${result.errorMessage}"
+                    )
                 }
                 recomputeSubscriptionState()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
-                Log.w("OrderViewModel", "Server subscription verification failed (will retry on reconnect): ${e.message}")
+                Log.e("OrderViewModel", "Server subscription verification failed (will retry on reconnect)", e)
                 isInitialSubscriptionCheckInProgress = false
                 if (!NetworkHelper.isOnline.value) {
                     hasVerifiedServerSubscriptionOnce = false
