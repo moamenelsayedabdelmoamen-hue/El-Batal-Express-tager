@@ -53,7 +53,7 @@
       ],
       "api_key": [
         {
-          "current_key": "AIzaSyCD3FF471HNRJVvYhe4GvgaCXc0quNIr2I"
+          "current_key": "AIzaSyCD3FF471HNRJVvYhe4GvgaCXc0quNIrI2"
         }
       ],
       "services": {
@@ -93,12 +93,20 @@
         },
         {
           "client_id": "877386066216-teoiin08tuumihc400nrbujdkhu3slmt.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.aistudio.elbatalexpresscaptain.captain",
+            "certificate_hash": "1a46eb51aa4fae28486477cac7b40eaf4b09d347"
+          }
+        },
+        {
+          "client_id": "877386066216-mlv22u7ci3jjmu4i3iqntrqb4p4gs6b4.apps.googleusercontent.com",
           "client_type": 3
         }
       ],
       "api_key": [
         {
-          "current_key": "AIzaSyCD3FF471HNRJVvYhe4GvgaCXc0quNIr2I"
+          "current_key": "AIzaSyCD3FF471HNRJVvYhe4GvgaCXc0quNIrI2"
         }
       ],
       "services": {
