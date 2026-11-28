@@ -622,6 +622,9 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                         val rawCaptPhoto = snapshot.getAnyString(
                             "captainPhotoUrl", "captain_photo_url", "captain_photo", "captainPhoto",
                             "driverPhotoUrl", "driver_photo_url", "driverPhoto", "driver_photo",
+                            "profileImageUrl", "profile_image_url", "photoUrl", "photo_url",
+                            "avatarUrl", "avatar_url", "imageUrl", "image_url",
+                            "profileImage", "profile_image", "profilePhoto", "profile_photo",
                             "captainImage", "captainImageUrl", "driverImage", "driverImageUrl",
                             "captainAvatar", "driverAvatar", "captainProfileImage", "driverProfileImage",
                             "captainLogo", "driverLogo", "captainStoragePath", "captainPhotoPath", "driverStoragePath"
@@ -1598,7 +1601,10 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             "captainImage", "captainImageUrl", "driverImage", "driverImageUrl",
             "captainAvatar", "driverAvatar", "captainProfileImage", "driverProfileImage",
             "captainLogo", "driverLogo", "captainStoragePath", "captainPhotoPath", "driverStoragePath",
-            "profileImagePath", "personalImage", "avatarUri"
+            "profileImageUrl", "profile_image_url", "photoUrl", "photo_url",
+            "avatarUrl", "avatar_url", "imageUrl", "image_url",
+            "profileImage", "profile_image", "profilePhoto", "profile_photo",
+            "profileImagePath", "profile_image_path", "personalImage", "avatarUri"
         ) ?: ""
         val captPhoto = if (
             FirebaseStorageManager.isPlaceholderAvatarUrl(rawCaptPhoto) ||
