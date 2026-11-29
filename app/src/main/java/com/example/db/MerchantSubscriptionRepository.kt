@@ -48,12 +48,39 @@ data class ServerSubscriptionFetchResult(
  * Converts Firebase failures into stable diagnostic codes. Raw exception messages are logged only;
  * user-facing messages remain actionable and do not expose backend details.
  */
-private fun subscriptionVerificationErrorCode(error: Exception): String = when (error) {
-    is FirebaseFunctionsException -> error.code.name
-    is FirebaseFirestoreException -> error.code.name
-    is java.io.IOException -> "NETWORK_ERROR"
-    is IllegalStateException -> "INVALID_RESPONSE"
-    else -> error.javaClass.simpleName.ifBlank { "UNKNOWN_ERROR" }
+/**
+ * Unwraps Java/Firebase task wrappers so diagnostics report the real Firebase failure
+ * instead of a generic ExecutionException/CompletionException.
+ */
+internal fun unwrapSubscriptionVerificationError(error: Throwable): Throwable {
+    var current = error
+    val visited = java.util.Collections.newSetFromMap(
+        java.util.IdentityHashMap<Throwable, Boolean>()
+    )
+    while (visited.add(current)) {
+        val isWrapper = current is java.util.concurrent.ExecutionException ||
+            current is java.util.concurrent.CompletionException ||
+            current is java.lang.reflect.InvocationTargetException
+        val cause = current.cause
+        if (!isWrapper || cause == null || cause === current) break
+        current = cause
+    }
+    return current
+}
+
+/**
+ * Converts the underlying Firebase failure into a stable diagnostic code.
+ * Wrapper exceptions are deliberately removed before classifying the failure.
+ */
+internal fun subscriptionVerificationErrorCode(error: Exception): String {
+    val root = unwrapSubscriptionVerificationError(error)
+    return when (root) {
+        is FirebaseFunctionsException -> root.code.name
+        is FirebaseFirestoreException -> root.code.name
+        is java.io.IOException -> "NETWORK_ERROR"
+        is IllegalStateException -> "INVALID_RESPONSE"
+        else -> root.javaClass.simpleName.ifBlank { "UNKNOWN_ERROR" }
+    }
 }
 
 private fun subscriptionVerificationErrorMessage(code: String?): String = when (code) {
