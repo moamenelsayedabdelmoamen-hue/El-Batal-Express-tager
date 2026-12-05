@@ -112,6 +112,9 @@ fun OrderReceiptImageCard(
         mutableStateOf(false)
     }
     var resolveTriggerNonce by remember(cleanOrderId, effectiveStoragePath) { mutableIntStateOf(0) }
+    var lastErrorDiagCode by remember(cleanOrderId, receiptImageUrl, effectiveStoragePath) {
+        mutableStateOf("")
+    }
 
     // Single guarded resolver: runs on initial mount (when only storagePath is present),
     // once automatically on Coil error (e.g. expired signed URL), or on explicit Retry click.
@@ -124,12 +127,16 @@ fun OrderReceiptImageCard(
                 resolvedUrl = currentDirect
                 isResolvingUrl = false
                 hasLoadError = false
+                lastErrorDiagCode = ""
                 return@LaunchedEffect
             }
         }
         if (effectiveStoragePath.isBlank()) {
             isResolvingUrl = false
             hasLoadError = resolvedUrl.isBlank()
+            if (hasLoadError && lastErrorDiagCode.isBlank()) {
+                lastErrorDiagCode = "NO_STORAGE_PATH"
+            }
             return@LaunchedEffect
         }
 
@@ -144,11 +151,14 @@ fun OrderReceiptImageCard(
         if (fetched.isNotBlank() && FirebaseStorageManager.isValidDisplayableOrderReceipt(fetched)) {
             resolvedUrl = fetched
             hasLoadError = false
+            lastErrorDiagCode = ""
         } else {
             hasLoadError = true
+            lastErrorDiagCode = FirebaseStorageManager.getLastResolutionDiagnostic(effectiveStoragePath)
+                .ifBlank { "RESOLVE_EMPTY" }
             Log.w(
                 TAG,
-                "Receipt URL resolution returned empty for order=${cleanOrderId.take(24)} path=${FirebaseStorageManager.sanitizePathForLog(effectiveStoragePath)}"
+                "Receipt URL resolution returned empty [$lastErrorDiagCode] for order=${cleanOrderId.take(24)} path=${FirebaseStorageManager.sanitizePathForLog(effectiveStoragePath)}"
             )
         }
     }
@@ -186,9 +196,12 @@ fun OrderReceiptImageCard(
                 },
                 onError = { errorState ->
                     isCoilLoading = false
+                    val throwable = errorState.result.throwable
+                    val httpCode = (throwable as? coil.network.HttpException)?.response?.code
+                    val coilCode = if (httpCode != null) "COIL_HTTP_$httpCode" else "COIL_${throwable.javaClass.simpleName}"
                     Log.w(
                         TAG,
-                        "Receipt image load failed for order=${cleanOrderId.take(24)} path=${FirebaseStorageManager.sanitizePathForLog(effectiveStoragePath)} err=${errorState.result.throwable.javaClass.simpleName}"
+                        "Receipt image load failed [$coilCode] for order=${cleanOrderId.take(24)} path=${FirebaseStorageManager.sanitizePathForLog(effectiveStoragePath)}"
                     )
                     if (!autoRefreshAttempted && effectiveStoragePath.isNotBlank()) {
                         autoRefreshAttempted = true
@@ -196,6 +209,7 @@ fun OrderReceiptImageCard(
                         hasLoadError = false
                         resolveTriggerNonce += 1
                     } else {
+                        lastErrorDiagCode = coilCode
                         hasLoadError = true
                     }
                 }
@@ -224,14 +238,14 @@ fun OrderReceiptImageCard(
         } else if (hasLoadError) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.padding(14.dp)
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(12.dp)
             ) {
                 Icon(
                     imageVector = Icons.Default.Warning,
                     contentDescription = "تعذر تحميل صورة الإيصال",
                     tint = Color(0xFFE65100),
-                    modifier = Modifier.size(26.dp)
+                    modifier = Modifier.size(24.dp)
                 )
                 Text(
                     text = "تعذر تحميل صورة الإيصال. تحقق من الاتصال بالإنترنت وحاول مرة أخرى.",
@@ -239,6 +253,14 @@ fun OrderReceiptImageCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center
                 )
+                if (lastErrorDiagCode.isNotBlank()) {
+                    Text(
+                        text = "رمز التشخيص: $lastErrorDiagCode",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
+                        textAlign = TextAlign.Center
+                    )
+                }
                 OutlinedButton(
                     onClick = {
                         autoRefreshAttempted = false

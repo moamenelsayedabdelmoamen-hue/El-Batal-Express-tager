@@ -460,6 +460,26 @@ service cloud.firestore {
       allow create, update, delete: if isAdmin();
     }
 
+    // Active subscription packages are readable by authenticated merchants (query: where isActive == true).
+    // Only Admins / Admin SDK can create, edit, disable, or delete packages.
+    match /subscription_packages/{packageId} {
+      allow get, list: if isAdmin() || (
+        isMerchantAccount() &&
+        ('isActive' in existing() && existing().isActive == true)
+      );
+      allow create, update, delete: if isAdmin();
+    }
+
+    // Archived past subscription periods are readable only by their owning merchant (query: where merchantId == uid).
+    // Merchants can never create, modify, or delete subscription history records.
+    match /subscription_history/{historyId} {
+      allow get, list: if isAdmin() || (
+        isMerchantAccount() &&
+        ('merchantId' in existing() && existing().merchantId == request.auth.uid)
+      );
+      allow create, update, delete: if isAdmin();
+    }
+
     match /payments/{paymentId} {
       allow get, list: if isAdmin() || (isMerchantAccount() && existing().merchantId == request.auth.uid);
       allow create, update, delete: if isAdmin();

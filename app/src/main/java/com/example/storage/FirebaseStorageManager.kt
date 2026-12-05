@@ -106,16 +106,116 @@ object FirebaseStorageManager {
         suspend fun getAuthorizedCallableUrl(storagePath: String, orderId: String?): String
     }
 
-    private val defaultStorageUrlResolverDelegate = object : StorageUrlResolverDelegate {
-        override suspend fun getSdkDownloadUrl(storagePath: String): String {
-            val storageRef = if (storagePath.startsWith("gs://", ignoreCase = true)) {
-                Firebase.storage.getReferenceFromUrl(storagePath)
-            } else {
-                Firebase.storage.reference.child(storagePath.removePrefix("/"))
+    private val lastResolutionDiagnostics = ConcurrentHashMap<String, String>()
+
+    fun getLastResolutionDiagnostic(rawPathOrUrl: String?): String {
+        val path = extractStoragePathFromUrl(rawPathOrUrl)
+        if (path.isNotEmpty()) {
+            lastResolutionDiagnostics[path]?.let { return it }
+        }
+        val trimmed = rawPathOrUrl?.trim().orEmpty()
+        return lastResolutionDiagnostics[trimmed].orEmpty()
+    }
+
+    private fun classifyStorageException(error: Throwable): String {
+        val storageEx = error as? com.google.firebase.storage.StorageException
+        if (storageEx != null) {
+            return when (storageEx.errorCode) {
+                com.google.firebase.storage.StorageException.ERROR_NOT_AUTHORIZED -> "STORAGE_403_DENIED"
+                com.google.firebase.storage.StorageException.ERROR_NOT_AUTHENTICATED -> "STORAGE_401_UNAUTH"
+                com.google.firebase.storage.StorageException.ERROR_OBJECT_NOT_FOUND -> "STORAGE_404_NOT_FOUND"
+                com.google.firebase.storage.StorageException.ERROR_BUCKET_NOT_FOUND -> "STORAGE_BUCKET_404"
+                com.google.firebase.storage.StorageException.ERROR_QUOTA_EXCEEDED -> "STORAGE_QUOTA"
+                com.google.firebase.storage.StorageException.ERROR_RETRY_LIMIT_EXCEEDED -> "STORAGE_TIMEOUT"
+                else -> "STORAGE_ERR_${storageEx.errorCode}"
             }
-            return kotlinx.coroutines.withTimeout(12_000L) {
+        }
+        val fnEx = error as? com.google.firebase.functions.FirebaseFunctionsException
+        if (fnEx != null) {
+            return "FUNC_${fnEx.code.name}"
+        }
+        return error.javaClass.simpleName.ifBlank { "UNKNOWN_ERR" }
+    }
+
+    private fun candidateStorageBuckets(): List<com.google.firebase.storage.FirebaseStorage> {
+        val list = mutableListOf<com.google.firebase.storage.FirebaseStorage>()
+        val defaultStorage = Firebase.storage
+        list.add(defaultStorage)
+        val defaultBucket = runCatching { defaultStorage.reference.bucket.trim() }.getOrDefault("")
+        val projectId = runCatching { defaultStorage.app.options.projectId?.trim().orEmpty() }.getOrDefault("")
+        val altBuckets = linkedSetOf<String>()
+        if (projectId.isNotEmpty()) {
+            altBuckets.add("$projectId.firebasestorage.app")
+            altBuckets.add("$projectId.appspot.com")
+        }
+        if (defaultBucket.endsWith(".firebasestorage.app")) {
+            altBuckets.add(defaultBucket.removeSuffix(".firebasestorage.app") + ".appspot.com")
+        } else if (defaultBucket.endsWith(".appspot.com")) {
+            altBuckets.add(defaultBucket.removeSuffix(".appspot.com") + ".firebasestorage.app")
+        }
+        altBuckets.remove(defaultBucket)
+        for (bucketName in altBuckets) {
+            runCatching { Firebase.storage("gs://$bucketName") }.getOrNull()?.let { list.add(it) }
+        }
+        return list
+    }
+
+    private suspend fun tryResolveFromStorageRef(
+        storageRef: com.google.firebase.storage.StorageReference
+    ): String {
+        val urlAttempt = runCatching {
+            kotlinx.coroutines.withTimeout(10_000L) {
                 storageRef.downloadUrl.await().toString()
             }
+        }
+        val directUrl = urlAttempt.getOrNull()?.trim().orEmpty()
+        if (directUrl.isNotEmpty()) return directUrl
+
+        val urlError = urlAttempt.exceptionOrNull()
+        val storageErrCode = (urlError as? com.google.firebase.storage.StorageException)?.errorCode
+        // If object is definitely absent or access is denied by rules, skip getBytes on this same ref.
+        if (storageErrCode == com.google.firebase.storage.StorageException.ERROR_OBJECT_NOT_FOUND ||
+            storageErrCode == com.google.firebase.storage.StorageException.ERROR_BUCKET_NOT_FOUND ||
+            storageErrCode == com.google.firebase.storage.StorageException.ERROR_NOT_AUTHORIZED ||
+            storageErrCode == com.google.firebase.storage.StorageException.ERROR_NOT_AUTHENTICATED
+        ) {
+            throw urlError
+        }
+
+        // Fallback: download authenticated bytes directly (succeeds even when object lacks a Firebase download token)
+        val bytes = kotlinx.coroutines.withTimeout(12_000L) {
+            storageRef.getBytes(5L * 1024L * 1024L).await()
+        }
+        if (bytes.isNotEmpty()) {
+            val encoded = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+            return "data:image/jpeg;base64,$encoded"
+        }
+        throw (urlError ?: IllegalStateException("EMPTY_STORAGE_BYTES"))
+    }
+
+    private val defaultStorageUrlResolverDelegate = object : StorageUrlResolverDelegate {
+        override suspend fun getSdkDownloadUrl(storagePath: String): String {
+            if (storagePath.startsWith("gs://", ignoreCase = true)) {
+                return tryResolveFromStorageRef(Firebase.storage.getReferenceFromUrl(storagePath))
+            }
+            val cleanPath = storagePath.removePrefix("/")
+            var lastError: Throwable? = null
+            for (storageInstance in candidateStorageBuckets()) {
+                try {
+                    val resolved = tryResolveFromStorageRef(storageInstance.reference.child(cleanPath))
+                    if (resolved.isNotEmpty()) return resolved
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (e: Throwable) {
+                    lastError = e
+                    val code = (e as? com.google.firebase.storage.StorageException)?.errorCode
+                    // Only stop immediately on auth failure; on NOT_FOUND or other errors try alternate bucket
+                    if (code == com.google.firebase.storage.StorageException.ERROR_NOT_AUTHENTICATED) {
+                        throw e
+                    }
+                }
+            }
+            throw (lastError ?: IllegalStateException("STORAGE_RESOLVE_FAILED"))
         }
 
         override suspend fun getAuthorizedCallableUrl(storagePath: String, orderId: String?): String {
@@ -145,6 +245,7 @@ object FirebaseStorageManager {
     fun clearResolvedStorageUrlCacheForTest() {
         resolvedStorageUrlCache.clear()
         inFlightStorageResolutions.clear()
+        lastResolutionDiagnostics.clear()
     }
 
     /**
@@ -498,20 +599,22 @@ object FirebaseStorageManager {
         val logPath = sanitizePathForLog(normalizedPath)
 
         val resolvedUrl = try {
+            var sdkDiagCode = ""
             val sdkUrl = try {
                 val candidate = delegate.getSdkDownloadUrl(normalizedPath)
                 if (isValidDisplayableCaptainPhoto(candidate)) candidate else ""
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 throw ce
             } catch (storageError: Exception) {
-                val errKind = storageError.javaClass.simpleName
-                safeLogW("Storage SDK read failed [$errKind] for '$logPath'; trying merchant-authorized callable")
+                sdkDiagCode = classifyStorageException(storageError)
+                safeLogW("Storage SDK read failed [$sdkDiagCode] for '$logPath'; trying merchant-authorized callable")
                 ""
             }
 
             if (sdkUrl.isNotEmpty()) {
                 resolvedStorageUrlCache[normalizedPath] = sdkUrl
                 resolvedStorageUrlCache[cacheKey] = sdkUrl
+                lastResolutionDiagnostics.remove(normalizedPath)
                 sdkUrl
             } else {
                 try {
@@ -522,16 +625,21 @@ object FirebaseStorageManager {
                     if (isValidDisplayableCaptainPhoto(signedUrl)) {
                         resolvedStorageUrlCache[normalizedPath] = signedUrl
                         resolvedStorageUrlCache[cacheKey] = signedUrl
+                        lastResolutionDiagnostics.remove(normalizedPath)
                         signedUrl
                     } else {
-                        safeLogW("Authorized callable returned empty/invalid URL for '$logPath'")
+                        val diag = listOf(sdkDiagCode, "CALLABLE_EMPTY").filter { it.isNotEmpty() }.joinToString("+")
+                        lastResolutionDiagnostics[normalizedPath] = diag
+                        safeLogW("Authorized callable returned empty/invalid URL [$diag] for '$logPath'")
                         ""
                     }
                 } catch (ce: kotlinx.coroutines.CancellationException) {
                     throw ce
                 } catch (callableError: Exception) {
-                    val callErrKind = callableError.javaClass.simpleName
-                    safeLogE("Authorized image resolution failed [$callErrKind] for '$logPath'")
+                    val callDiagCode = classifyStorageException(callableError)
+                    val combined = listOf(sdkDiagCode, callDiagCode).filter { it.isNotEmpty() }.joinToString("+")
+                    lastResolutionDiagnostics[normalizedPath] = combined
+                    safeLogE("Authorized image resolution failed [$combined] for '$logPath'")
                     ""
                 }
             }
@@ -544,8 +652,8 @@ object FirebaseStorageManager {
     }
 
     /**
-     * Resolves a captain's canonical profile photo (`captains/{captainId}/profile/profile.jpg`)
-     * without scanning unauthorized/legacy Storage folders that `storage.rules` strictly denies.
+     * Resolves a captain's canonical profile photo (`captains/{captainId}/profile/profile.jpg`),
+     * with production-only fallback to alternative extensions if the canonical JPEG is absent.
      */
     suspend fun findCaptainPhotoInStorage(
         captainId: String,
@@ -555,11 +663,66 @@ object FirebaseStorageManager {
         val cleanId = captainId.trim()
         if (cleanId.isEmpty()) return@withContext ""
         val canonicalProfilePath = "captains/$cleanId/profile/profile.jpg"
-        resolveFirebaseStorageDownloadUrl(
+        val primary = resolveFirebaseStorageDownloadUrl(
             rawPathOrUrl = canonicalProfilePath,
             orderId = orderId,
             bypassCache = bypassCache
         )
+        if (primary.isNotEmpty() || storageUrlResolverDelegateForTest != null) {
+            return@withContext primary
+        }
+        val fallbackPaths = listOf(
+            "captains/$cleanId/profile/profile.jpeg",
+            "captains/$cleanId/profile/profile.png",
+            "captains/$cleanId/profile/profile.webp",
+            "captains/$cleanId/profile.jpg"
+        )
+        for (path in fallbackPaths) {
+            val resolved = resolveFirebaseStorageDownloadUrl(
+                rawPathOrUrl = path,
+                orderId = orderId,
+                bypassCache = bypassCache
+            )
+            if (resolved.isNotEmpty()) return@withContext resolved
+        }
+        ""
+    }
+
+    /**
+     * Discovers an order receipt image directly under `orders/{orderId}/receipts/` when Firestore
+     * marks customer details submitted but does not expose a recognized receipt URL/path field.
+     * Returns `Pair(displayableUrl, storagePath)` or empty strings if none found/authorized.
+     */
+    suspend fun discoverOrderReceiptInStorage(
+        orderId: String
+    ): Pair<String, String> = withContext(Dispatchers.IO) {
+        val cleanOrderId = orderId.trim()
+        if (cleanOrderId.isEmpty() || storageUrlResolverDelegateForTest != null) {
+            return@withContext Pair("", "")
+        }
+        val folderPath = "orders/$cleanOrderId/receipts"
+        for (storageInstance in candidateStorageBuckets()) {
+            try {
+                val listResult = kotlinx.coroutines.withTimeout(10_000L) {
+                    storageInstance.reference.child(folderPath).list(5).await()
+                }
+                val item = listResult.items.lastOrNull() ?: continue
+                val itemPath = item.path.removePrefix("/")
+                val resolvedUrl = tryResolveFromStorageRef(item)
+                if (isValidDisplayableCaptainPhoto(resolvedUrl)) {
+                    resolvedStorageUrlCache[itemPath] = resolvedUrl
+                    resolvedStorageUrlCache["$itemPath|$cleanOrderId"] = resolvedUrl
+                    return@withContext Pair(resolvedUrl, itemPath)
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
+                val code = classifyStorageException(e)
+                lastResolutionDiagnostics[folderPath] = code
+                safeLogW("Receipt folder discovery failed [$code] for '$folderPath'")
+            }
+        }
+        Pair("", "")
     }
 
 

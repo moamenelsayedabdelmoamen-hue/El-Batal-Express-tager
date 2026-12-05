@@ -2,7 +2,14 @@ package com.example.db
 
 import android.util.Log
 import com.example.notification.MerchantMessagingService
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApiNotAvailableException
+import com.google.firebase.FirebaseException
+import com.google.firebase.FirebaseNetworkException
+import com.google.firebase.FirebaseTooManyRequestsException
+import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -12,11 +19,98 @@ import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.firestore
 import com.google.firebase.functions.FirebaseFunctionsException
 import com.google.firebase.functions.functions
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.tasks.await
+import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 fun interface CloudFunctionInvoker {
     suspend fun call(region: String, functionName: String, payload: Any): Any?
+}
+
+data class SubscriptionAuthState(
+    val uid: String,
+    val isEmailVerified: Boolean
+)
+
+/**
+ * Abstraction over Firebase Authentication session, email verification, and ID token validation.
+ * Never returns raw ID tokens or sensitive credentials to callers or logs.
+ */
+interface SubscriptionAuthVerifier {
+    fun currentUser(): SubscriptionAuthState?
+    suspend fun ensureValidIdToken(forceRefresh: Boolean): Result<Boolean>
+    suspend fun reloadUser(): Result<SubscriptionAuthState?>
+}
+
+data class SubscriptionMerchantServerResult(
+    val snapshot: RawSubscriptionSnapshot?,
+    val document: DocumentSnapshot? = null
+)
+
+/**
+ * Abstraction over authoritative Firestore `Source.SERVER` subscription reads.
+ */
+interface SubscriptionFirestoreReader {
+    suspend fun readCanonicalSubscription(uid: String): RawSubscriptionSnapshot?
+    suspend fun queryMerchantSubscriptions(uid: String): List<RawSubscriptionSnapshot>
+    suspend fun readMerchantDocument(uid: String): SubscriptionMerchantServerResult
+}
+
+data class SubscriptionErrorDetail(
+    val errorCode: String,
+    val exceptionClass: String,
+    val rootCauseClass: String,
+    val firebaseErrorCode: String? = null,
+    val safeMessage: String? = null,
+    val isTransient: Boolean = false,
+    val isAuthRelated: Boolean = false
+)
+
+data class SubscriptionSourceAttempt(
+    val source: String,
+    val attempted: Boolean = true,
+    val succeeded: Boolean,
+    val durationMs: Long = 0L,
+    val retryCount: Int = 0,
+    val error: SubscriptionErrorDetail? = null
+)
+
+data class SubscriptionVerificationDiagnostics(
+    val uidTag: String,
+    val region: String,
+    val functionName: String,
+    val startedAtMs: Long,
+    val totalDurationMs: Long,
+    val authUserPresent: Boolean,
+    val emailVerified: Boolean,
+    val idTokenValidated: Boolean,
+    val forcedTokenRefreshUsed: Boolean,
+    val attempts: List<SubscriptionSourceAttempt>,
+    val verifiedFromServer: Boolean,
+    val summaryCode: String? = null
+) {
+    fun toSafeSummaryString(): String {
+        val sourcesPart = attempts.joinToString(separator = "; ") { attempt ->
+            val status = when {
+                !attempt.attempted -> "SKIPPED"
+                attempt.succeeded -> "OK"
+                else -> "FAIL(${attempt.error?.errorCode ?: "UNKNOWN"})"
+            }
+            val rootPart = attempt.error?.let {
+                " root=${it.rootCauseClass}" +
+                    (it.firebaseErrorCode?.let { fc -> " fb=$fc" }.orEmpty())
+            }.orEmpty()
+            "${attempt.source}=$status[${attempt.durationMs}ms,retries=${attempt.retryCount}]$rootPart"
+        }
+        return "uid=$uidTag region=$region fn=$functionName startedAt=$startedAtMs " +
+            "durationMs=$totalDurationMs authPresent=$authUserPresent emailVerified=$emailVerified " +
+            "tokenOk=$idTokenValidated forcedRefresh=$forcedTokenRefreshUsed " +
+            "verified=$verifiedFromServer summary=${summaryCode ?: "NONE"} | $sourcesPart"
+    }
 }
 
 data class CaptainRequestResult(
@@ -36,21 +130,51 @@ data class ServerSubscriptionFetchResult(
     val subscriptionSnapshot: RawSubscriptionSnapshot? = null,
     val subscriptionHistoryDocs: List<RawSubscriptionSnapshot> = emptyList(),
     val merchantDocument: DocumentSnapshot? = null,
+    val merchantSnapshot: RawSubscriptionSnapshot? = null,
     val activeCaptainsCount: Int? = null,
     val verifiedFromServer: Boolean = false,
     val errorMessage: String? = null,
     val errorCode: String? = null,
-    val errorSource: String? = null
+    val errorSource: String? = null,
+    val diagnostics: SubscriptionVerificationDiagnostics? = null
 )
 
+private val SENSITIVE_JWT_REGEX = Regex("eyJ[A-Za-z0-9_\\-\\.]{10,}")
+private val SENSITIVE_API_KEY_REGEX = Regex("AIza[0-9A-Za-z_\\-]{10,}")
+private val SENSITIVE_KV_REGEX = Regex("(?i)(bearer|authorization|id_?token|refresh_?token|access_?token|password|passwd|secret|api_?key|card|iban|wallet)\\s*[:=]\\s*\\S+")
+private val SENSITIVE_EMAIL_REGEX = Regex("[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,}")
+private val SENSITIVE_PHONE_REGEX = Regex("\\b(?:\\+?20)?0?1[0125][0-9]{8}\\b")
+
+internal fun anonymizeUidForLogs(uid: String): String {
+    val clean = uid.trim()
+    if (clean.isEmpty()) return "uid#empty"
+    return runCatching {
+        val digest = MessageDigest.getInstance("SHA-256").digest(clean.toByteArray(Charsets.UTF_8))
+        val hex = digest.take(4).joinToString("") { "%02x".format(it) }
+        "uid#$hex"
+    }.getOrElse {
+        "uid#${clean.hashCode().toUInt().toString(16)}"
+    }
+}
+
+internal fun sanitizeDiagnosticMessage(raw: String?): String? {
+    val trimmed = raw?.trim().orEmpty()
+    if (trimmed.isEmpty()) return null
+    val redacted = trimmed
+        .replace(SENSITIVE_JWT_REGEX, "[REDACTED_TOKEN]")
+        .replace(SENSITIVE_API_KEY_REGEX, "[REDACTED_KEY]")
+        .replace(SENSITIVE_KV_REGEX, "$1=[REDACTED]")
+        .replace(SENSITIVE_EMAIL_REGEX, "[REDACTED_EMAIL]")
+        .replace(SENSITIVE_PHONE_REGEX, "[REDACTED_PHONE]")
+        .replace(Regex("\\s+"), " ")
+        .trim()
+    return if (redacted.length > 160) redacted.take(157) + "..." else redacted
+}
 
 /**
- * Converts Firebase failures into stable diagnostic codes. Raw exception messages are logged only;
- * user-facing messages remain actionable and do not expose backend details.
- */
-/**
- * Unwraps Java/Firebase task wrappers so diagnostics report the real Firebase failure
- * instead of a generic ExecutionException/CompletionException.
+ * Unwraps Java/Firebase task wrappers AND generic base [FirebaseException] wrappers when an inner
+ * cause provides a more specific exception (e.g. FirebaseAuthException, FirebaseFunctionsException,
+ * FirebaseFirestoreException, ApiException, IOException).
  */
 internal fun unwrapSubscriptionVerificationError(error: Throwable): Throwable {
     var current = error
@@ -58,48 +182,286 @@ internal fun unwrapSubscriptionVerificationError(error: Throwable): Throwable {
         java.util.IdentityHashMap<Throwable, Boolean>()
     )
     while (visited.add(current)) {
-        val isWrapper = current is java.util.concurrent.ExecutionException ||
-            current is java.util.concurrent.CompletionException ||
-            current is java.lang.reflect.InvocationTargetException
         val cause = current.cause
-        if (!isWrapper || cause == null || cause === current) break
+        if (cause == null || cause === current) break
+
+        val isJavaWrapper = current is java.util.concurrent.ExecutionException ||
+            current is java.util.concurrent.CompletionException ||
+            current is java.lang.reflect.InvocationTargetException ||
+            current.javaClass == RuntimeException::class.java
+
+        val isGenericFirebaseWrapper = current.javaClass == FirebaseException::class.java
+
+        val isGenericWrapperWithSpecificCause = (current is FirebaseException) && (
+            cause is FirebaseFunctionsException ||
+                cause is FirebaseFirestoreException ||
+                cause is FirebaseAuthException ||
+                cause is FirebaseNetworkException ||
+                cause is FirebaseTooManyRequestsException ||
+                cause is FirebaseApiNotAvailableException ||
+                cause is ApiException ||
+                cause is java.io.IOException ||
+                cause is TimeoutCancellationException
+            )
+
+        if (!isJavaWrapper && !isGenericFirebaseWrapper && !isGenericWrapperWithSpecificCause) {
+            break
+        }
         current = cause
     }
     return current
 }
 
-/**
- * Converts the underlying Firebase failure into a stable diagnostic code.
- * Wrapper exceptions are deliberately removed before classifying the failure.
- */
-internal fun subscriptionVerificationErrorCode(error: Exception): String {
-    val root = unwrapSubscriptionVerificationError(error)
-    return when (root) {
-        is FirebaseFunctionsException -> root.code.name
-        is FirebaseFirestoreException -> root.code.name
-        is java.io.IOException -> "NETWORK_ERROR"
-        is IllegalStateException -> "INVALID_RESPONSE"
-        else -> root.javaClass.simpleName.ifBlank { "UNKNOWN_ERROR" }
+private fun classifyBaseFirebaseExceptionMessage(message: String?): Triple<String, Boolean, Boolean> {
+    // Triple(errorCode, isTransient, isAuthRelated)
+    val msg = message.orEmpty().lowercase(Locale.ROOT)
+    return when {
+        msg.contains("app check") || msg.contains("appcheck") || msg.contains("attestation") ->
+            Triple("APP_CHECK_ERROR", false, true)
+        msg.contains("api key") || msg.contains("apikey") || msg.contains("sha-1") ||
+            msg.contains("sha1") || msg.contains("api_key_android_app_blocked") ||
+            msg.contains("requests from this android client application") ||
+            msg.contains("identitytoolkit") || msg.contains("securetoken") ->
+            Triple("FIREBASE_API_KEY_OR_SHA_ERROR", false, true)
+        msg.contains("network") || msg.contains("offline") || msg.contains("unable to resolve host") ||
+            msg.contains("timeout") || msg.contains("timed out") || msg.contains("connection") ||
+            msg.contains("socket") ->
+            Triple("NETWORK_ERROR", true, false)
+        msg.contains("token") || msg.contains("unauthenticated") || msg.contains("not signed in") ||
+            msg.contains("no signed") || msg.contains("credential") || msg.contains("user_disabled") ->
+            Triple("UNAUTHENTICATED", false, true)
+        msg.contains("permission") || msg.contains("insufficient permissions") ->
+            Triple("PERMISSION_DENIED", false, false)
+        msg.contains("too many requests") || msg.contains("quota") ->
+            Triple("RESOURCE_EXHAUSTED", true, false)
+        msg.contains("internal error") ->
+            Triple("FIREBASE_INTERNAL_ERROR", false, false)
+        else ->
+            Triple("FIREBASE_SDK_ERROR", false, false)
     }
 }
 
-private fun subscriptionVerificationErrorMessage(code: String?): String = when (code) {
-    "PERMISSION_DENIED" ->
+internal fun inspectSubscriptionVerificationError(error: Throwable): SubscriptionErrorDetail {
+    val root = unwrapSubscriptionVerificationError(error)
+    val exceptionClass = error.javaClass.simpleName.ifBlank { error.javaClass.name }
+    val rootCauseClass = root.javaClass.simpleName.ifBlank { root.javaClass.name }
+    val safeMsg = sanitizeDiagnosticMessage(root.message ?: error.message)
+
+    return when (root) {
+        is FirebaseFunctionsException -> {
+            val codeName = root.code.name
+            val transient = root.code == FirebaseFunctionsException.Code.UNAVAILABLE ||
+                root.code == FirebaseFunctionsException.Code.DEADLINE_EXCEEDED ||
+                root.code == FirebaseFunctionsException.Code.ABORTED ||
+                root.code == FirebaseFunctionsException.Code.RESOURCE_EXHAUSTED
+            val authRelated = root.code == FirebaseFunctionsException.Code.UNAUTHENTICATED ||
+                root.code == FirebaseFunctionsException.Code.FAILED_PRECONDITION
+            SubscriptionErrorDetail(
+                errorCode = codeName,
+                exceptionClass = exceptionClass,
+                rootCauseClass = rootCauseClass,
+                firebaseErrorCode = "FUNCTIONS_$codeName",
+                safeMessage = safeMsg,
+                isTransient = transient,
+                isAuthRelated = authRelated
+            )
+        }
+        is FirebaseFirestoreException -> {
+            val codeName = root.code.name
+            val transient = root.code == FirebaseFirestoreException.Code.UNAVAILABLE ||
+                root.code == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED ||
+                root.code == FirebaseFirestoreException.Code.ABORTED ||
+                root.code == FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED
+            val authRelated = root.code == FirebaseFirestoreException.Code.UNAUTHENTICATED
+            SubscriptionErrorDetail(
+                errorCode = codeName,
+                exceptionClass = exceptionClass,
+                rootCauseClass = rootCauseClass,
+                firebaseErrorCode = "FIRESTORE_$codeName",
+                safeMessage = safeMsg,
+                isTransient = transient,
+                isAuthRelated = authRelated
+            )
+        }
+        is FirebaseAuthException -> {
+            val rawAuthCode = root.errorCode.trim().uppercase(Locale.ROOT).ifBlank { "UNKNOWN" }
+            val normalizedCode = if (rawAuthCode.startsWith("AUTH_")) rawAuthCode else "AUTH_$rawAuthCode"
+            val transient = rawAuthCode.contains("NETWORK") || rawAuthCode.contains("TOO_MANY_REQUESTS")
+            SubscriptionErrorDetail(
+                errorCode = normalizedCode,
+                exceptionClass = exceptionClass,
+                rootCauseClass = rootCauseClass,
+                firebaseErrorCode = rawAuthCode,
+                safeMessage = safeMsg,
+                isTransient = transient,
+                isAuthRelated = !transient
+            )
+        }
+        is FirebaseNetworkException -> SubscriptionErrorDetail(
+            errorCode = "NETWORK_ERROR",
+            exceptionClass = exceptionClass,
+            rootCauseClass = rootCauseClass,
+            firebaseErrorCode = "FIREBASE_NETWORK",
+            safeMessage = safeMsg,
+            isTransient = true,
+            isAuthRelated = false
+        )
+        is FirebaseTooManyRequestsException -> SubscriptionErrorDetail(
+            errorCode = "RESOURCE_EXHAUSTED",
+            exceptionClass = exceptionClass,
+            rootCauseClass = rootCauseClass,
+            firebaseErrorCode = "TOO_MANY_REQUESTS",
+            safeMessage = safeMsg,
+            isTransient = true,
+            isAuthRelated = false
+        )
+        is FirebaseApiNotAvailableException -> SubscriptionErrorDetail(
+            errorCode = "FIREBASE_API_NOT_AVAILABLE",
+            exceptionClass = exceptionClass,
+            rootCauseClass = rootCauseClass,
+            firebaseErrorCode = "API_NOT_AVAILABLE",
+            safeMessage = safeMsg,
+            isTransient = false,
+            isAuthRelated = false
+        )
+        is ApiException -> {
+            val statusCode = root.statusCode
+            val statusName = runCatching {
+                CommonStatusCodes.getStatusCodeString(statusCode)
+                    .trim()
+                    .uppercase(Locale.ROOT)
+                    .replace(Regex("[^A-Z0-9_]"), "_")
+            }.getOrNull().orEmpty()
+            val formattedCode = if (statusName.isNotBlank() && !statusName.startsWith("UNKNOWN_STATUS_CODE")) {
+                "PLAY_SERVICES_${statusName}_$statusCode"
+            } else {
+                "PLAY_SERVICES_$statusCode"
+            }
+            val transient = statusCode == CommonStatusCodes.NETWORK_ERROR ||
+                statusCode == CommonStatusCodes.TIMEOUT ||
+                statusCode == CommonStatusCodes.INTERRUPTED ||
+                statusCode == CommonStatusCodes.INTERNAL_ERROR
+            val authRelated = statusCode == CommonStatusCodes.SIGN_IN_REQUIRED ||
+                statusCode == CommonStatusCodes.INVALID_ACCOUNT ||
+                statusCode == CommonStatusCodes.DEVELOPER_ERROR
+            SubscriptionErrorDetail(
+                errorCode = formattedCode,
+                exceptionClass = exceptionClass,
+                rootCauseClass = rootCauseClass,
+                firebaseErrorCode = "GMS_$statusCode",
+                safeMessage = safeMsg,
+                isTransient = transient,
+                isAuthRelated = authRelated
+            )
+        }
+        is TimeoutCancellationException -> SubscriptionErrorDetail(
+            errorCode = "DEADLINE_EXCEEDED",
+            exceptionClass = exceptionClass,
+            rootCauseClass = rootCauseClass,
+            firebaseErrorCode = "TIMEOUT",
+            safeMessage = safeMsg,
+            isTransient = true,
+            isAuthRelated = false
+        )
+        is java.io.IOException -> SubscriptionErrorDetail(
+            errorCode = "NETWORK_ERROR",
+            exceptionClass = exceptionClass,
+            rootCauseClass = rootCauseClass,
+            firebaseErrorCode = "IO_ERROR",
+            safeMessage = safeMsg,
+            isTransient = true,
+            isAuthRelated = false
+        )
+        is IllegalStateException -> SubscriptionErrorDetail(
+            errorCode = if (root.message == "NO_SIGNED_IN_USER") "UNAUTHENTICATED" else "INVALID_RESPONSE",
+            exceptionClass = exceptionClass,
+            rootCauseClass = rootCauseClass,
+            firebaseErrorCode = if (root.message == "NO_SIGNED_IN_USER") "NO_SIGNED_IN_USER" else null,
+            safeMessage = safeMsg,
+            isTransient = false,
+            isAuthRelated = root.message == "NO_SIGNED_IN_USER"
+        )
+        is FirebaseException -> {
+            val (classifiedCode, transient, authRelated) = classifyBaseFirebaseExceptionMessage(root.message ?: error.message)
+            SubscriptionErrorDetail(
+                errorCode = classifiedCode,
+                exceptionClass = exceptionClass,
+                rootCauseClass = rootCauseClass,
+                firebaseErrorCode = classifiedCode,
+                safeMessage = safeMsg,
+                isTransient = transient,
+                isAuthRelated = authRelated
+            )
+        }
+        else -> {
+            val fallbackName = rootCauseClass.ifBlank { "UNKNOWN_ERROR" }
+            SubscriptionErrorDetail(
+                errorCode = fallbackName,
+                exceptionClass = exceptionClass,
+                rootCauseClass = rootCauseClass,
+                safeMessage = safeMsg,
+                isTransient = false,
+                isAuthRelated = false
+            )
+        }
+    }
+}
+
+/**
+ * Converts the underlying Firebase/Play Services/network failure into a stable diagnostic code.
+ * Wrapper exceptions (including generic FirebaseException wrapping a real root cause) are always
+ * unwrapped before classifying the failure.
+ */
+internal fun subscriptionVerificationErrorCode(error: Exception): String =
+    inspectSubscriptionVerificationError(error).errorCode
+
+internal fun buildCombinedVerificationErrorCode(attempts: List<SubscriptionSourceAttempt>): String {
+    val failed = attempts.filter { it.attempted && !it.succeeded && it.error != null }
+    if (failed.isEmpty()) return "UNKNOWN_ERROR"
+
+    val distinctCodes = failed.mapNotNull { it.error?.errorCode }.distinct()
+    if (distinctCodes.size == 1) return distinctCodes.first()
+
+    val authCode = failed.firstOrNull { it.source == "auth_session" || it.source == "auth_id_token" }?.error?.errorCode
+    if (authCode != null) return authCode
+
+    val fnCode = failed.firstOrNull { it.source == "getMerchantSubscription" }?.error?.errorCode
+    val fsCodes = failed
+        .filter { it.source != "getMerchantSubscription" }
+        .mapNotNull { it.error?.errorCode }
+        .distinct()
+
+    return when {
+        fnCode != null && fsCodes.isNotEmpty() -> "FN:$fnCode|FS:${fsCodes.joinToString(",")}"
+        fnCode != null -> fnCode
+        fsCodes.isNotEmpty() -> fsCodes.joinToString(",")
+        else -> distinctCodes.first()
+    }
+}
+
+private fun subscriptionVerificationErrorMessage(code: String?): String = when {
+    code == "PERMISSION_DENIED" ->
         "رفض Firebase صلاحية قراءة بيانات الاشتراك. تحقق من Firestore Rules وهوية حساب التاجر."
-    "UNAUTHENTICATED" ->
-        "انتهت جلسة تسجيل الدخول أو تعذر إثبات هوية الحساب. سجّل الدخول مجدداً."
-    "FAILED_PRECONDITION" ->
+    code == "UNAUTHENTICATED" || code?.startsWith("AUTH_") == true ->
+        "انتهت جلسة تسجيل الدخول أو تعذر إثبات هوية الحساب ($code). سجّل الدخول مجدداً."
+    code == "FAILED_PRECONDITION" || code == "EMAIL_NOT_VERIFIED" ->
         "الخادم رفض التحقق بسبب شرط غير مستوفى، مثل عدم تأكيد البريد الإلكتروني."
-    "UNAVAILABLE", "NETWORK_ERROR" ->
+    code == "APP_CHECK_ERROR" ->
+        "رفض الخادم التحقق من سلامة التطبيق (App Check). يرجى تحديث التطبيق أو مراجعة إعدادات Firebase."
+    code == "FIREBASE_API_KEY_OR_SHA_ERROR" ->
+        "تعذر توثيق التطبيق مع Firebase بسبب إعدادات مفتاح API أو شهادة التوقيع."
+    code == "UNAVAILABLE" || code == "NETWORK_ERROR" ->
         "خدمة الاشتراكات غير متاحة حالياً أو يوجد انقطاع بالإنترنت. أعد المحاولة عند عودة الاتصال."
-    "DEADLINE_EXCEEDED" ->
+    code == "DEADLINE_EXCEEDED" ->
         "استغرق الخادم وقتاً أطول من المسموح للتحقق من الاشتراك. أعد المحاولة."
-    "RESOURCE_EXHAUSTED" ->
+    code == "RESOURCE_EXHAUSTED" ->
         "تم تجاوز الحد المسموح لطلبات الخادم مؤقتاً. انتظر قليلاً ثم أعد المحاولة."
-    "NOT_FOUND" ->
+    code == "NOT_FOUND" ->
         "لم يتم العثور على خدمة التحقق المطلوبة على الخادم. تحقق من نشر Cloud Functions."
-    "INVALID_RESPONSE" ->
+    code == "INVALID_RESPONSE" ->
         "وصل رد غير صالح من خدمة التحقق. تحقق من إصدار Cloud Functions المنشور وتوافقه مع التطبيق."
+    code?.startsWith("PLAY_SERVICES_") == true ->
+        "تعذر الاتصال عبر خدمات Google Play ($code). تأكد من تحديث خدمات Google Play والاتصال بالإنترنت."
     else ->
         "تعذر التحقق من حالة الاشتراك مع السيرفر. رمز التشخيص: ${code ?: "UNKNOWN_ERROR"}."
 }
@@ -212,7 +574,10 @@ sealed class ManualSubscriptionUiState {
  * 3. FCM device token persistence for instant subscription sync push signals.
  */
 class MerchantSubscriptionRepository(
-    private val callableInvoker: CloudFunctionInvoker = defaultFirebaseCallableInvoker()
+    private val callableInvoker: CloudFunctionInvoker = defaultFirebaseCallableInvoker(),
+    private val authVerifier: SubscriptionAuthVerifier = defaultFirebaseSubscriptionAuthVerifier(),
+    private val firestoreReader: SubscriptionFirestoreReader = defaultFirebaseSubscriptionFirestoreReader(),
+    private val retryDelayMs: Long = 350L
 ) {
 
     private val orderRequestInFlight = AtomicBoolean(false)
@@ -220,9 +585,22 @@ class MerchantSubscriptionRepository(
 
     companion object {
         private const val TAG = "MerchantSubRepo"
+        private const val DIAG_TAG = "SubVerifyDiag"
         const val FUNCTIONS_REGION = "us-central1"
         const val PRIMARY_ORDER_FUNCTION = "merchantCreateOrder"
         const val MANUAL_SUBSCRIPTION_FUNCTION = "submitManualSubscriptionRequest"
+
+        private fun safeLogI(tag: String, msg: String) {
+            runCatching { Log.i(tag, msg) }
+        }
+
+        private fun safeLogW(tag: String, msg: String, tr: Throwable? = null) {
+            runCatching { if (tr != null) Log.w(tag, msg, tr) else Log.w(tag, msg) }
+        }
+
+        private fun safeLogE(tag: String, msg: String, tr: Throwable? = null) {
+            runCatching { if (tr != null) Log.e(tag, msg, tr) else Log.e(tag, msg) }
+        }
 
         private fun defaultFirebaseCallableInvoker(): CloudFunctionInvoker =
             CloudFunctionInvoker { region, functionName, payload ->
@@ -231,6 +609,87 @@ class MerchantSubscriptionRepository(
                     .call(payload)
                     .await()
                     .getData()
+            }
+
+        private fun defaultFirebaseSubscriptionAuthVerifier(): SubscriptionAuthVerifier =
+            object : SubscriptionAuthVerifier {
+                override fun currentUser(): SubscriptionAuthState? = runCatching {
+                    Firebase.auth.currentUser?.let { user ->
+                        SubscriptionAuthState(
+                            uid = user.uid,
+                            isEmailVerified = user.isEmailVerified
+                        )
+                    }
+                }.getOrNull()
+
+                override suspend fun ensureValidIdToken(forceRefresh: Boolean): Result<Boolean> {
+                    val user = runCatching { Firebase.auth.currentUser }.getOrNull()
+                        ?: return Result.failure(IllegalStateException("NO_SIGNED_IN_USER"))
+                    return try {
+                        val tokenResult = user.getIdToken(forceRefresh).await()
+                        val valid = !tokenResult.token.isNullOrBlank()
+                        if (valid) {
+                            Result.success(true)
+                        } else {
+                            Result.failure(IllegalStateException("NO_SIGNED_IN_USER"))
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: Exception) {
+                        Result.failure(e)
+                    }
+                }
+
+                override suspend fun reloadUser(): Result<SubscriptionAuthState?> {
+                    val user = runCatching { Firebase.auth.currentUser }.getOrNull()
+                        ?: return Result.failure(IllegalStateException("NO_SIGNED_IN_USER"))
+                    return try {
+                        user.reload().await()
+                        val refreshed = Firebase.auth.currentUser
+                        Result.success(
+                            refreshed?.let {
+                                SubscriptionAuthState(
+                                    uid = it.uid,
+                                    isEmailVerified = it.isEmailVerified
+                                )
+                            }
+                        )
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: Exception) {
+                        Result.failure(e)
+                    }
+                }
+            }
+
+        private fun defaultFirebaseSubscriptionFirestoreReader(): SubscriptionFirestoreReader =
+            object : SubscriptionFirestoreReader {
+                override suspend fun readCanonicalSubscription(uid: String): RawSubscriptionSnapshot {
+                    val snap = Firebase.firestore.collection("subscriptions")
+                        .document(uid)
+                        .get(Source.SERVER)
+                        .await()
+                    return SubscriptionSyncResolver.fromFirestoreSnapshot(snap)
+                }
+
+                override suspend fun queryMerchantSubscriptions(uid: String): List<RawSubscriptionSnapshot> {
+                    val querySnapshot = Firebase.firestore.collection("subscriptions")
+                        .whereEqualTo("merchantId", uid)
+                        .get(Source.SERVER)
+                        .await()
+                    return querySnapshot.documents.map { SubscriptionSyncResolver.fromFirestoreSnapshot(it) }
+                }
+
+                override suspend fun readMerchantDocument(uid: String): SubscriptionMerchantServerResult {
+                    val snap = Firebase.firestore.collection("merchants")
+                        .document(uid)
+                        .get(Source.SERVER)
+                        .await()
+                    return SubscriptionMerchantServerResult(
+                        snapshot = if (snap.exists()) SubscriptionSyncResolver.fromFirestoreSnapshot(snap) else null,
+                        document = snap
+                    )
+                }
             }
 
         fun normalizeEgyptianMobile(rawPhone: String?): String? {
@@ -1006,118 +1465,396 @@ class MerchantSubscriptionRepository(
 
     /**
      * Verifies subscription state directly against:
-     * 1. Cloud Function `getMerchantSubscription` (pinned to us-central1)
-     * 2. Firestore `Source.SERVER` on `subscriptions/{uid}`, `subscriptions.whereEqualTo("merchantId", uid)`, and `merchants/{uid}`
+     * 1. Firebase Auth user presence, email verification, and validated ID token (with at most ONE
+     *    forced `reload()` + `getIdToken(true)` refresh when needed; never trusts a stale local session).
+     * 2. Cloud Function `getMerchantSubscription` (pinned to us-central1, max 1 retry on transient
+     *    or token-refreshable error).
+     * 3. Firestore `Source.SERVER` on `subscriptions/{uid}`, `subscriptions.whereEqualTo("merchantId", uid)`,
+     *    and `merchants/{uid}` (each recorded independently without masking errors).
+     *
      * Reconciles canonical + auto-ID subscriptions ensuring an expired doc never beats a valid active subscription.
      */
     suspend fun fetchAuthoritativeSubscription(uid: String): ServerSubscriptionFetchResult {
-        if (uid.isBlank()) return ServerSubscriptionFetchResult()
+        val cleanUid = uid.trim()
+        if (cleanUid.isBlank()) return ServerSubscriptionFetchResult()
 
+        val startedAtMs = System.currentTimeMillis()
+        val uidTag = anonymizeUidForLogs(cleanUid)
+        val attempts = mutableListOf<SubscriptionSourceAttempt>()
+
+        var authState = authVerifier.currentUser()
+        var emailVerified = authState?.isEmailVerified == true
+        var idTokenValidated = false
+        var forcedTokenRefreshUsed = false
+
+        // Stage 0: Strict Authentication & ID Token Validation (never trust local session alone)
+        if (authState == null || authState.uid != cleanUid) {
+            val authErr = SubscriptionErrorDetail(
+                errorCode = "UNAUTHENTICATED",
+                exceptionClass = "AuthSessionState",
+                rootCauseClass = "AuthSessionState",
+                firebaseErrorCode = "NO_MATCHING_AUTH_USER",
+                safeMessage = "No active matching FirebaseAuth user",
+                isTransient = false,
+                isAuthRelated = true
+            )
+            attempts.add(
+                SubscriptionSourceAttempt(
+                    source = "auth_session",
+                    attempted = true,
+                    succeeded = false,
+                    durationMs = System.currentTimeMillis() - startedAtMs,
+                    error = authErr
+                )
+            )
+            val diag = SubscriptionVerificationDiagnostics(
+                uidTag = uidTag,
+                region = FUNCTIONS_REGION,
+                functionName = "getMerchantSubscription",
+                startedAtMs = startedAtMs,
+                totalDurationMs = System.currentTimeMillis() - startedAtMs,
+                authUserPresent = false,
+                emailVerified = false,
+                idTokenValidated = false,
+                forcedTokenRefreshUsed = false,
+                attempts = attempts.toList(),
+                verifiedFromServer = false,
+                summaryCode = "UNAUTHENTICATED"
+            )
+            safeLogE(DIAG_TAG, "Auth session rejected before server verification | ${diag.toSafeSummaryString()}")
+            return ServerSubscriptionFetchResult(
+                verifiedFromServer = false,
+                errorMessage = subscriptionVerificationErrorMessage("UNAUTHENTICATED"),
+                errorCode = "UNAUTHENTICATED",
+                errorSource = "FirebaseAuth session",
+                diagnostics = diag
+            )
+        }
+
+        val tokenCheckStartMs = System.currentTimeMillis()
+        var tokenErrorDetail: SubscriptionErrorDetail? = null
+        var tokenRetries = 0
+        val initialTokenResult = authVerifier.ensureValidIdToken(forceRefresh = false)
+        if (initialTokenResult.isSuccess && initialTokenResult.getOrDefault(false) && emailVerified) {
+            idTokenValidated = true
+        } else {
+            // Execute reload + getIdToken(true) AT MOST ONCE when token check fails or email_verified is stale
+            forcedTokenRefreshUsed = true
+            tokenRetries = 1
+            val reloadRes = authVerifier.reloadUser()
+            reloadRes.onSuccess { reloaded ->
+                if (reloaded != null && reloaded.uid == cleanUid) {
+                    authState = reloaded
+                    emailVerified = reloaded.isEmailVerified
+                }
+            }
+            val forcedTokenResult = authVerifier.ensureValidIdToken(forceRefresh = true)
+            if (forcedTokenResult.isSuccess && forcedTokenResult.getOrDefault(false)) {
+                idTokenValidated = true
+            } else {
+                val failureCause = forcedTokenResult.exceptionOrNull()
+                    ?: reloadRes.exceptionOrNull()
+                    ?: initialTokenResult.exceptionOrNull()
+                    ?: IllegalStateException("NO_SIGNED_IN_USER")
+                tokenErrorDetail = inspectSubscriptionVerificationError(failureCause)
+                safeLogE(
+                    DIAG_TAG,
+                    "ID token validation failed after single forced refresh | uid=$uidTag code=${tokenErrorDetail.errorCode} root=${tokenErrorDetail.rootCauseClass} msg=${tokenErrorDetail.safeMessage}",
+                    failureCause
+                )
+            }
+        }
+        attempts.add(
+            SubscriptionSourceAttempt(
+                source = "auth_id_token",
+                attempted = true,
+                succeeded = idTokenValidated,
+                durationMs = System.currentTimeMillis() - tokenCheckStartMs,
+                retryCount = tokenRetries,
+                error = tokenErrorDetail
+            )
+        )
+
+        if (!idTokenValidated) {
+            val code = tokenErrorDetail?.errorCode ?: "UNAUTHENTICATED"
+            val diag = SubscriptionVerificationDiagnostics(
+                uidTag = uidTag,
+                region = FUNCTIONS_REGION,
+                functionName = "getMerchantSubscription",
+                startedAtMs = startedAtMs,
+                totalDurationMs = System.currentTimeMillis() - startedAtMs,
+                authUserPresent = true,
+                emailVerified = emailVerified,
+                idTokenValidated = false,
+                forcedTokenRefreshUsed = forcedTokenRefreshUsed,
+                attempts = attempts.toList(),
+                verifiedFromServer = false,
+                summaryCode = code
+            )
+            safeLogE(DIAG_TAG, "Verification aborted due to invalid ID token | ${diag.toSafeSummaryString()}")
+            return ServerSubscriptionFetchResult(
+                verifiedFromServer = false,
+                errorMessage = subscriptionVerificationErrorMessage(code),
+                errorCode = code,
+                errorSource = "FirebaseAuth ID Token",
+                diagnostics = diag
+            )
+        }
+
+        // Stage 1: Cloud Function `getMerchantSubscription` (us-central1)
         var callableSnapshot: RawSubscriptionSnapshot? = null
         var callableActiveCount: Int? = null
         var verified = false
-        var lastErrorCode: String? = null
-        var lastErrorSource: String? = null
 
-        val currentUser = Firebase.auth.currentUser
-        if (currentUser != null && currentUser.uid == uid && currentUser.isEmailVerified) {
-            try {
-                val rawData = callableInvoker.call(
-                    region = FUNCTIONS_REGION,
-                    functionName = "getMerchantSubscription",
-                    payload = hashMapOf("merchantId" to uid)
-                )
-                val dataMap = rawData as? Map<*, *>
-                if (dataMap == null) {
-                    throw IllegalStateException("getMerchantSubscription returned a non-map response")
+        if (emailVerified) {
+            val fnStartMs = System.currentTimeMillis()
+            var fnRetries = 0
+            var fnErrorDetail: SubscriptionErrorDetail? = null
+            var fnSucceeded = false
+
+            while (true) {
+                try {
+                    val rawData = callableInvoker.call(
+                        region = FUNCTIONS_REGION,
+                        functionName = "getMerchantSubscription",
+                        payload = hashMapOf("merchantId" to cleanUid)
+                    )
+                    val dataMap = rawData as? Map<*, *>
+                        ?: throw IllegalStateException("getMerchantSubscription returned a non-map response")
+                    callableSnapshot = SubscriptionSyncResolver.fromServerCallableMap(dataMap)
+                    callableActiveCount = (dataMap["activeCaptainsCount"] as? Number)?.toInt()
+                    verified = true
+                    fnSucceeded = true
+                    fnErrorDetail = null
+                    break
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    val detail = inspectSubscriptionVerificationError(e)
+                    fnErrorDetail = detail
+                    safeLogE(
+                        DIAG_TAG,
+                        "getMerchantSubscription failed (attempt=${fnRetries + 1}) | uid=$uidTag code=${detail.errorCode} fb=${detail.firebaseErrorCode} exc=${detail.exceptionClass} root=${detail.rootCauseClass} msg=${detail.safeMessage}",
+                        e
+                    )
+
+                    val canRefreshAuthAndRetry = detail.isAuthRelated && !forcedTokenRefreshUsed && fnRetries == 0
+                    val canRetryTransient = detail.isTransient && fnRetries == 0
+
+                    if (canRefreshAuthAndRetry) {
+                        forcedTokenRefreshUsed = true
+                        fnRetries += 1
+                        val reloadRes = authVerifier.reloadUser()
+                        reloadRes.onSuccess { reloaded ->
+                            if (reloaded != null && reloaded.uid == cleanUid) {
+                                emailVerified = reloaded.isEmailVerified
+                            }
+                        }
+                        val refreshedToken = authVerifier.ensureValidIdToken(forceRefresh = true)
+                        if (refreshedToken.isSuccess && refreshedToken.getOrDefault(false) && emailVerified) {
+                            continue
+                        } else {
+                            refreshedToken.exceptionOrNull()?.let { tokenEx ->
+                                fnErrorDetail = inspectSubscriptionVerificationError(tokenEx)
+                            }
+                            break
+                        }
+                    } else if (canRetryTransient) {
+                        fnRetries += 1
+                        if (retryDelayMs > 0L) delay(retryDelayMs)
+                        continue
+                    } else {
+                        break
+                    }
                 }
-                callableSnapshot = SubscriptionSyncResolver.fromServerCallableMap(dataMap)
-                callableActiveCount = (dataMap["activeCaptainsCount"] as? Number)?.toInt()
-                verified = true
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                lastErrorCode = subscriptionVerificationErrorCode(e)
-                lastErrorSource = "Cloud Function getMerchantSubscription"
-                Log.e(TAG, "getMerchantSubscription failed [${lastErrorCode}]; falling back to Firestore Source.SERVER", e)
             }
+
+            attempts.add(
+                SubscriptionSourceAttempt(
+                    source = "getMerchantSubscription",
+                    attempted = true,
+                    succeeded = fnSucceeded,
+                    durationMs = System.currentTimeMillis() - fnStartMs,
+                    retryCount = fnRetries,
+                    error = fnErrorDetail
+                )
+            )
+        } else {
+            attempts.add(
+                SubscriptionSourceAttempt(
+                    source = "getMerchantSubscription",
+                    attempted = true,
+                    succeeded = false,
+                    durationMs = 0L,
+                    retryCount = 0,
+                    error = SubscriptionErrorDetail(
+                        errorCode = "EMAIL_NOT_VERIFIED",
+                        exceptionClass = "AuthEmailState",
+                        rootCauseClass = "AuthEmailState",
+                        firebaseErrorCode = "FAILED_PRECONDITION",
+                        safeMessage = "Email not verified after reload",
+                        isTransient = false,
+                        isAuthRelated = true
+                    )
+                )
+            )
         }
 
-        var serverSubSnap: DocumentSnapshot? = null
+        // Stage 2: Independent Firestore Source.SERVER verification reads (never mask individual errors)
+        var serverSubSnapshot: RawSubscriptionSnapshot? = null
+        var serverSubReadSucceeded = false
         var serverSubQueryDocs: List<RawSubscriptionSnapshot> = emptyList()
         var subscriptionQueryReadSucceeded = false
         var serverMerchSnap: DocumentSnapshot? = null
-        try {
-            // The callable already reads subscriptions/{uid} from the server. Reuse
-            // that authoritative snapshot instead of paying for the same document twice.
-            serverSubSnap = if (callableSnapshot == null) {
+        var serverMerchSubSnapshot: RawSubscriptionSnapshot? = null
+        var serverMerchReadSucceeded = false
+
+        // 2a. Canonical subscriptions/{uid} (only needed when callable did not supply it)
+        if (callableSnapshot == null) {
+            val subDocStartMs = System.currentTimeMillis()
+            var subDocRetries = 0
+            var subDocError: SubscriptionErrorDetail? = null
+            while (true) {
                 try {
-                    Firebase.firestore.collection("subscriptions").document(uid).get(Source.SERVER).await()
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                    Log.e(TAG, "Source.SERVER read subscriptions/$uid failed", e)
-                    if (lastErrorCode == null) {
-                        lastErrorCode = subscriptionVerificationErrorCode(e)
-                        lastErrorSource = "Firestore subscriptions/$uid"
+                    serverSubSnapshot = firestoreReader.readCanonicalSubscription(cleanUid)
+                    serverSubReadSucceeded = true
+                    subDocError = null
+                    break
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    val detail = inspectSubscriptionVerificationError(e)
+                    subDocError = detail
+                    safeLogE(
+                        DIAG_TAG,
+                        "Source.SERVER subscriptions/{uid} failed (attempt=${subDocRetries + 1}) | uid=$uidTag code=${detail.errorCode} root=${detail.rootCauseClass} msg=${detail.safeMessage}",
+                        e
+                    )
+                    if (detail.isTransient && subDocRetries == 0) {
+                        subDocRetries += 1
+                        if (retryDelayMs > 0L) delay(retryDelayMs)
+                        continue
                     }
-                    null
+                    break
                 }
-            } else {
-                null
             }
-            serverSubQueryDocs = try {
-                val querySnapshot = Firebase.firestore.collection("subscriptions")
-                    .whereEqualTo("merchantId", uid)
-                    .get(Source.SERVER)
-                    .await()
-                subscriptionQueryReadSucceeded = true
-                querySnapshot.documents.map { SubscriptionSyncResolver.fromFirestoreSnapshot(it) }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "Source.SERVER query subscriptions where merchantId=$uid failed", e)
-                if (lastErrorCode == null) {
-                    lastErrorCode = subscriptionVerificationErrorCode(e)
-                    lastErrorSource = "Firestore subscriptions query"
+            attempts.add(
+                SubscriptionSourceAttempt(
+                    source = "subscriptions/{uid}",
+                    attempted = true,
+                    succeeded = serverSubReadSucceeded,
+                    durationMs = System.currentTimeMillis() - subDocStartMs,
+                    retryCount = subDocRetries,
+                    error = subDocError
+                )
+            )
+        } else {
+            attempts.add(
+                SubscriptionSourceAttempt(
+                    source = "subscriptions/{uid}",
+                    attempted = false,
+                    succeeded = true,
+                    durationMs = 0L
+                )
+            )
+        }
+
+        // 2b. Query subscriptions where merchantId == uid
+        run {
+            val queryStartMs = System.currentTimeMillis()
+            var queryRetries = 0
+            var queryError: SubscriptionErrorDetail? = null
+            while (true) {
+                try {
+                    serverSubQueryDocs = firestoreReader.queryMerchantSubscriptions(cleanUid)
+                    subscriptionQueryReadSucceeded = true
+                    queryError = null
+                    break
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    val detail = inspectSubscriptionVerificationError(e)
+                    queryError = detail
+                    safeLogE(
+                        DIAG_TAG,
+                        "Source.SERVER subscriptions query failed (attempt=${queryRetries + 1}) | uid=$uidTag code=${detail.errorCode} root=${detail.rootCauseClass} msg=${detail.safeMessage}",
+                        e
+                    )
+                    if (detail.isTransient && queryRetries == 0) {
+                        queryRetries += 1
+                        if (retryDelayMs > 0L) delay(retryDelayMs)
+                        continue
+                    }
+                    break
                 }
-                emptyList()
             }
-            serverMerchSnap = try {
-                Firebase.firestore.collection("merchants").document(uid).get(Source.SERVER).await()
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "Source.SERVER read merchants/$uid failed", e)
-                if (lastErrorCode == null) {
-                    lastErrorCode = subscriptionVerificationErrorCode(e)
-                    lastErrorSource = "Firestore merchants/$uid"
+            attempts.add(
+                SubscriptionSourceAttempt(
+                    source = "subscriptions query",
+                    attempted = true,
+                    succeeded = subscriptionQueryReadSucceeded,
+                    durationMs = System.currentTimeMillis() - queryStartMs,
+                    retryCount = queryRetries,
+                    error = queryError
+                )
+            )
+        }
+
+        // 2c. Merchant document merchants/{uid}
+        run {
+            val merchStartMs = System.currentTimeMillis()
+            var merchRetries = 0
+            var merchError: SubscriptionErrorDetail? = null
+            while (true) {
+                try {
+                    val merchResult = firestoreReader.readMerchantDocument(cleanUid)
+                    serverMerchSnap = merchResult.document
+                    serverMerchSubSnapshot = merchResult.snapshot
+                    serverMerchReadSucceeded = true
+                    merchError = null
+                    break
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    val detail = inspectSubscriptionVerificationError(e)
+                    merchError = detail
+                    safeLogE(
+                        DIAG_TAG,
+                        "Source.SERVER merchants/{uid} failed (attempt=${merchRetries + 1}) | uid=$uidTag code=${detail.errorCode} root=${detail.rootCauseClass} msg=${detail.safeMessage}",
+                        e
+                    )
+                    if (detail.isTransient && merchRetries == 0) {
+                        merchRetries += 1
+                        if (retryDelayMs > 0L) delay(retryDelayMs)
+                        continue
+                    }
+                    break
                 }
-                null
             }
-            if (callableSnapshot != null || serverSubSnap != null || subscriptionQueryReadSucceeded || serverMerchSnap != null) {
-                verified = true
-            }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-            Log.e(TAG, "Firestore Source.SERVER subscription read failed", e)
-            if (lastErrorCode == null) {
-                lastErrorCode = subscriptionVerificationErrorCode(e)
-                lastErrorSource = "Firestore Source.SERVER"
-            }
+            attempts.add(
+                SubscriptionSourceAttempt(
+                    source = "merchants/{uid}",
+                    attempted = true,
+                    succeeded = serverMerchReadSucceeded,
+                    durationMs = System.currentTimeMillis() - merchStartMs,
+                    retryCount = merchRetries,
+                    error = merchError
+                )
+            )
+        }
+
+        if (callableSnapshot != null || serverSubReadSucceeded || subscriptionQueryReadSucceeded || serverMerchReadSucceeded) {
+            verified = true
         }
 
         val canonicalFirestoreSub = callableSnapshot
-            ?: serverSubSnap?.let { SubscriptionSyncResolver.fromFirestoreSnapshot(it) }
+            ?: serverSubSnapshot
             ?: RawSubscriptionSnapshot(exists = false)
 
         val candidates = buildList {
             if (canonicalFirestoreSub.exists) add(canonicalFirestoreSub)
             addAll(serverSubQueryDocs)
-            // When the callable supplied canonicalFirestoreSub, do not add the same
-            // snapshot twice. Keep it as an extra candidate only during Firestore fallback.
-            if (serverSubSnap != null && callableSnapshot != null && callableSnapshot.exists) {
+            if (serverSubSnapshot != null && callableSnapshot != null && callableSnapshot.exists) {
                 add(callableSnapshot)
             }
         }
@@ -1127,25 +1864,52 @@ class MerchantSubscriptionRepository(
                 queryDocs = candidates
             )
         } else {
-            callableSnapshot ?: serverSubSnap?.let { SubscriptionSyncResolver.fromFirestoreSnapshot(it) }
+            callableSnapshot ?: serverSubSnapshot
+        }
+
+        val combinedErrorCode = if (!verified) buildCombinedVerificationErrorCode(attempts) else null
+        val failedSourcesSummary = if (!verified) {
+            attempts.filter { it.attempted && !it.succeeded }.joinToString(", ") { it.source }.ifBlank { null }
+        } else {
+            null
+        }
+        val diagnostics = SubscriptionVerificationDiagnostics(
+            uidTag = uidTag,
+            region = FUNCTIONS_REGION,
+            functionName = "getMerchantSubscription",
+            startedAtMs = startedAtMs,
+            totalDurationMs = System.currentTimeMillis() - startedAtMs,
+            authUserPresent = true,
+            emailVerified = emailVerified,
+            idTokenValidated = idTokenValidated,
+            forcedTokenRefreshUsed = forcedTokenRefreshUsed,
+            attempts = attempts.toList(),
+            verifiedFromServer = verified,
+            summaryCode = combinedErrorCode
+        )
+
+        if (verified) {
+            safeLogI(DIAG_TAG, "Subscription verification succeeded | ${diagnostics.toSafeSummaryString()}")
+        } else {
+            safeLogE(DIAG_TAG, "Subscription verification FAILED across all sources | ${diagnostics.toSafeSummaryString()}")
         }
 
         return ServerSubscriptionFetchResult(
             subscriptionSnapshot = finalSubSnapshot,
             subscriptionHistoryDocs = buildList {
-                // Keep actual Firestore history documents here; callableSnapshot is
-                // used for the authoritative current state above, not as a history row.
-                if (serverSubSnap?.exists() == true) {
-                    add(SubscriptionSyncResolver.fromFirestoreSnapshot(serverSubSnap!!))
+                if (serverSubSnapshot?.exists == true) {
+                    add(serverSubSnapshot)
                 }
                 addAll(serverSubQueryDocs)
             },
             merchantDocument = serverMerchSnap,
+            merchantSnapshot = serverMerchSubSnapshot,
             activeCaptainsCount = callableActiveCount,
             verifiedFromServer = verified,
-            errorMessage = if (!verified) subscriptionVerificationErrorMessage(lastErrorCode) else null,
-            errorCode = if (!verified) lastErrorCode ?: "UNKNOWN_ERROR" else null,
-            errorSource = if (!verified) lastErrorSource else null
+            errorMessage = if (!verified) subscriptionVerificationErrorMessage(combinedErrorCode) else null,
+            errorCode = combinedErrorCode,
+            errorSource = failedSourcesSummary,
+            diagnostics = diagnostics
         )
     }
 
@@ -1153,8 +1917,14 @@ class MerchantSubscriptionRepository(
      * Calls Cloud Function `validateMerchantSubscription` before critical captain dispatch actions.
      */
     suspend fun validateSubscriptionOnServer(requestedCaptains: Int = 1): ServerSubscriptionValidationResult? {
-        val user = Firebase.auth.currentUser ?: return null
+        val user = authVerifier.currentUser() ?: return null
         if (!user.isEmailVerified) return null
+        val tokenOk = authVerifier.ensureValidIdToken(forceRefresh = false)
+            .getOrDefault(false)
+        if (!tokenOk) {
+            val forcedOk = authVerifier.ensureValidIdToken(forceRefresh = true).getOrDefault(false)
+            if (!forcedOk) return null
+        }
         return try {
             val rawData = callableInvoker.call(
                 region = FUNCTIONS_REGION,
@@ -1173,8 +1943,15 @@ class MerchantSubscriptionRepository(
                 activeCaptainsCount = activeCount,
                 message = msg
             )
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
-            Log.w(TAG, "validateMerchantSubscription check warning: ${e.message}")
+            val detail = inspectSubscriptionVerificationError(e)
+            safeLogW(
+                DIAG_TAG,
+                "validateMerchantSubscription failed | uid=${anonymizeUidForLogs(user.uid)} code=${detail.errorCode} root=${detail.rootCauseClass} msg=${detail.safeMessage}",
+                e
+            )
             null
         }
     }

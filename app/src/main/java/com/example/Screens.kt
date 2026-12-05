@@ -3974,21 +3974,22 @@ fun CaptainInfoSection(
         if (captainImageFailed && !retriedStorageLookup && (effectiveCaptainPhotoPath.isNotBlank() || cleanCaptainId.isNotEmpty())) {
             retriedStorageLookup = true
             isResolvingCaptainPhoto = true
-            val refreshedUrl = when {
-                effectiveCaptainPhotoPath.isNotBlank() ->
-                    FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(
-                        rawPathOrUrl = effectiveCaptainPhotoPath,
-                        orderId = cleanOrderKey.ifBlank { null },
-                        bypassCache = true
-                    )
-                cleanCaptainId.isNotEmpty() ->
-                    FirebaseStorageManager.findCaptainPhotoInStorage(
-                        captainId = cleanCaptainId,
-                        orderId = cleanOrderKey.ifBlank { null },
-                        bypassCache = true
-                    )
-                else -> ""
-            }
+            val refreshedFromPath = if (effectiveCaptainPhotoPath.isNotBlank()) {
+                FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(
+                    rawPathOrUrl = effectiveCaptainPhotoPath,
+                    orderId = cleanOrderKey.ifBlank { null },
+                    bypassCache = true
+                )
+            } else ""
+            val refreshedUrl = if (refreshedFromPath.isNotBlank() && FirebaseStorageManager.isValidDisplayableCaptainPhoto(refreshedFromPath)) {
+                refreshedFromPath
+            } else if (cleanCaptainId.isNotEmpty()) {
+                FirebaseStorageManager.findCaptainPhotoInStorage(
+                    captainId = cleanCaptainId,
+                    orderId = cleanOrderKey.ifBlank { null },
+                    bypassCache = true
+                )
+            } else ""
             isResolvingCaptainPhoto = false
             if (refreshedUrl.isNotBlank() && FirebaseStorageManager.isValidDisplayableCaptainPhoto(refreshedUrl)) {
                 resolvedCaptainPhotoUrl = refreshedUrl

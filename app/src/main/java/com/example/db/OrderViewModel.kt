@@ -522,6 +522,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
     private val notifiedExpiringSoonKeys = ConcurrentHashMap.newKeySet<String>()
     @Volatile
     private var lastObservedOnlineState: Boolean = NetworkHelper.isOnline.value
+    private val subscriptionRefreshCoordinator = SubscriptionRefreshCoordinator()
 
     private val userOrdersDocs = mutableMapOf<String, DocumentSnapshot>()
     private val restaurantOrdersDocs = mutableMapOf<String, DocumentSnapshot>()
@@ -531,9 +532,11 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
     // (such as `clearListeners()` or `rebuildMergedFirestoreOrders()`) never observe null fields.
     private val notifiedAwaitingConfirmationKeys = ConcurrentHashMap.newKeySet<String>()
     private val resolvedOrderStoragePhotoCache = ConcurrentHashMap<String, String>()
+    private val discoveredOrderReceiptCache = ConcurrentHashMap<String, Pair<String, String>>()
     private val captainInfoByPhoneCache = ConcurrentHashMap<String, CaptainLocationInfo>()
     private val captainLookupTimestampMs = ConcurrentHashMap<String, Long>()
     private val storagePathLookupTimestampMs = ConcurrentHashMap<String, Long>()
+    private val receiptDiscoveryTimestampMs = ConcurrentHashMap<String, Long>()
     private val pendingCreatedOrders = ConcurrentHashMap<String, DeliveryOrderEntity>()
     @Volatile
     private var merchantOrdersPermDenied: Boolean = false
@@ -650,22 +653,30 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                         val captainPhotoMedia = FirebaseStorageManager.extractBestMediaReference(
                             urlCandidates = snapshot.getAllStrings(
                                 "captainPhotoUrl", "captain_photo_url", "captain_photo", "captainPhoto",
+                                "captainProfileImageUrl", "captain_profile_image_url", "captainProfilePhoto",
+                                "captain_profile_photo", "captainPersonalImage", "captain_personal_image",
                                 "driverPhotoUrl", "driver_photo_url", "driverPhoto", "driver_photo",
+                                "driverProfileImageUrl", "driver_profile_image_url",
                                 "profileImageUrl", "profile_image_url", "photoUrl", "photo_url",
                                 "avatarUrl", "avatar_url", "imageUrl", "image_url",
                                 "profileImage", "profile_image", "profilePhoto", "profile_photo",
+                                "personalPhotoUrl", "personal_photo_url", "personalPhoto", "selfieUrl",
                                 "captainImage", "captainImageUrl", "driverImage", "driverImageUrl",
                                 "captainAvatar", "driverAvatar", "captainProfileImage", "driverProfileImage",
                                 "captainLogo", "driverLogo"
                             ) + snapshot.getNestedStrings(
-                                "captain", "photoUrl", "profileImageUrl", "avatarUrl", "imageUrl"
+                                "captain", "photoUrl", "profileImageUrl", "captainPhotoUrl",
+                                "avatarUrl", "imageUrl", "profileImage", "avatar", "personalImage"
                             ),
                             pathCandidates = snapshot.getAllStrings(
-                                "captainPhotoPath", "captain_photo_path", "captainStoragePath",
-                                "captain_storage_path", "driverStoragePath", "driverPhotoPath",
-                                "profileImagePath", "profile_image_path", "personalImage", "avatarUri"
+                                "captainPhotoPath", "captain_photo_path", "captainPhotoStoragePath",
+                                "captain_photo_storage_path", "captainStoragePath", "captain_storage_path",
+                                "captainProfileImagePath", "captain_profile_image_path",
+                                "driverStoragePath", "driverPhotoPath", "driverProfileImagePath",
+                                "profileImagePath", "profile_image_path", "personalImage",
+                                "personal_image", "personalPhotoPath", "selfiePath", "avatarUri"
                             ) + snapshot.getNestedStrings(
-                                "captain", "profileImagePath", "photoPath", "storagePath"
+                                "captain", "profileImagePath", "captainPhotoPath", "photoPath", "storagePath", "personalImage"
                             )
                         )
                         val rawCaptPhoto = captainPhotoMedia.displayableUrl
@@ -1194,18 +1205,22 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         val missingCaptainIds = mutableSetOf<String>()
         val captainOrderIds = linkedMapOf<String, String>()
         val unresolvedStoragePaths = linkedMapOf<String, String>()
+        val missingReceiptOrderIds = mutableSetOf<String>()
         val nowMs = System.currentTimeMillis()
 
         val mappedOrders = sortedDocs.mapNotNull { doc ->
             try {
                 val parsedOrder = mapDocToOrder(doc)
-                val orderId = parsedOrder.firestoreOrderId.ifBlank { doc.id }
+                val orderId = doc.id.ifBlank { parsedOrder.firestoreOrderId }
 
                 // Receipt images may be stored as Firebase Storage paths (`orders/{orderId}/receipts/{file}`),
                 // direct download URLs, or signed URLs (which can expire). Always preserve `receiptStoragePath`
                 // on the entity so the UI can show loading/retry states instead of hiding the receipt.
+                val discoveredReceipt = discoveredOrderReceiptCache[orderId]
                 val rawReceiptUrl = parsedOrder.receiptImageUrl.trim()
+                    .ifBlank { discoveredReceipt?.first.orEmpty() }
                 val rawReceiptPath = parsedOrder.receiptStoragePath.trim()
+                    .ifBlank { discoveredReceipt?.second.orEmpty() }
                 val cachedReceiptUrl = if (rawReceiptPath.isNotBlank()) {
                     resolvedOrderStoragePhotoCache[rawReceiptPath]
                         .orEmpty()
@@ -1221,6 +1236,11 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 if (rawReceiptPath.isNotBlank() && resolvedReceiptUrl.isBlank()) {
                     unresolvedStoragePaths[rawReceiptPath] = orderId
+                } else if (rawReceiptPath.isBlank() && resolvedReceiptUrl.isBlank() &&
+                    (parsedOrder.customerDetailsSubmitted ||
+                        parsedOrder.status in listOf("بانتظار تأكيد البيانات", "بيانات مرفوضة", "جاري التوصيل", "تم التسليم"))
+                ) {
+                    missingReceiptOrderIds.add(orderId)
                 }
 
                 val captId = parsedOrder.captainId?.trim().orEmpty()
@@ -1362,11 +1382,12 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        if (missingCaptainIds.isNotEmpty() || unresolvedStoragePaths.isNotEmpty()) {
+        if (missingCaptainIds.isNotEmpty() || unresolvedStoragePaths.isNotEmpty() || missingReceiptOrderIds.isNotEmpty()) {
             fetchAndCacheCaptains(
                 captainIds = missingCaptainIds,
                 storagePathsToResolve = unresolvedStoragePaths,
-                captainOrderIds = captainOrderIds
+                captainOrderIds = captainOrderIds,
+                missingReceiptOrderIds = missingReceiptOrderIds
             )
         }
     }
@@ -1515,7 +1536,8 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
     private fun fetchAndCacheCaptains(
         captainIds: Set<String>,
         storagePathsToResolve: Map<String, String> = emptyMap(),
-        captainOrderIds: Map<String, String> = emptyMap()
+        captainOrderIds: Map<String, String> = emptyMap(),
+        missingReceiptOrderIds: Set<String> = emptySet()
     ) {
         val attemptTime = System.currentTimeMillis()
         val idsToQuery = captainIds.filter { id ->
@@ -1532,7 +1554,14 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         }
         pathsToQuery.keys.forEach { storagePathLookupTimestampMs[it] = attemptTime }
 
-        if (idsToQuery.isEmpty() && pathsToQuery.isEmpty()) return
+        val receiptOrderIdsToDiscover = missingReceiptOrderIds.filter { oid ->
+            if (discoveredOrderReceiptCache.containsKey(oid)) return@filter false
+            val prev = receiptDiscoveryTimestampMs[oid] ?: 0L
+            attemptTime - prev >= 20_000L
+        }
+        receiptOrderIdsToDiscover.forEach { receiptDiscoveryTimestampMs[it] = attemptTime }
+
+        if (idsToQuery.isEmpty() && pathsToQuery.isEmpty() && receiptOrderIdsToDiscover.isEmpty()) return
 
         viewModelScope.launch(Dispatchers.IO) {
             var updatedAny = false
@@ -1551,6 +1580,15 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 if (FirebaseStorageManager.isValidDisplayableCaptainPhoto(resolved)) {
                     resolvedOrderStoragePhotoCache[rawPath] = resolved
+                    updatedAny = true
+                }
+            }
+
+            for (oid in receiptOrderIdsToDiscover) {
+                val (foundUrl, foundPath) = FirebaseStorageManager.discoverOrderReceiptInStorage(oid)
+                if (foundUrl.isNotBlank() && foundPath.isNotBlank()) {
+                    discoveredOrderReceiptCache[oid] = Pair(foundUrl, foundPath)
+                    resolvedOrderStoragePhotoCache[foundPath] = foundUrl
                     updatedAny = true
                 }
             }
@@ -1707,22 +1745,30 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         val captainMedia = FirebaseStorageManager.extractBestMediaReference(
             urlCandidates = doc.getAllStrings(
                 "captainPhotoUrl", "captain_photo_url", "captain_photo", "captainPhoto",
+                "captainProfileImageUrl", "captain_profile_image_url", "captainProfilePhoto",
+                "captain_profile_photo", "captainPersonalImage", "captain_personal_image",
                 "driverPhotoUrl", "driver_photo_url", "driverPhoto", "driver_photo",
+                "driverProfileImageUrl", "driver_profile_image_url",
                 "captainImage", "captainImageUrl", "driverImage", "driverImageUrl",
                 "captainAvatar", "driverAvatar", "captainProfileImage", "driverProfileImage",
                 "captainLogo", "driverLogo",
                 "profileImageUrl", "profile_image_url", "photoUrl", "photo_url",
                 "avatarUrl", "avatar_url", "imageUrl", "image_url",
+                "personalPhotoUrl", "personal_photo_url", "personalPhoto", "selfieUrl",
                 "profileImage", "profile_image", "profilePhoto", "profile_photo"
             ) + doc.getNestedStrings(
-                "captain", "photoUrl", "profileImageUrl", "avatarUrl", "imageUrl"
+                "captain", "photoUrl", "profileImageUrl", "captainPhotoUrl",
+                "avatarUrl", "imageUrl", "profileImage", "avatar", "personalImage"
             ),
             pathCandidates = doc.getAllStrings(
-                "captainPhotoPath", "captain_photo_path", "captainStoragePath",
-                "captain_storage_path", "driverStoragePath", "driverPhotoPath",
-                "profileImagePath", "profile_image_path", "personalImage", "personal_image", "avatarUri"
+                "captainPhotoPath", "captain_photo_path", "captainPhotoStoragePath",
+                "captain_photo_storage_path", "captainStoragePath", "captain_storage_path",
+                "captainProfileImagePath", "captain_profile_image_path",
+                "driverStoragePath", "driverPhotoPath", "driverProfileImagePath",
+                "profileImagePath", "profile_image_path", "personalImage",
+                "personal_image", "personalPhotoPath", "selfiePath", "avatarUri"
             ) + doc.getNestedStrings(
-                "captain", "profileImagePath", "photoPath", "storagePath"
+                "captain", "profileImagePath", "captainPhotoPath", "photoPath", "storagePath", "personalImage"
             )
         )
         val captPhoto = captainMedia.displayableUrl
@@ -1733,27 +1779,43 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         val receiptMedia = FirebaseStorageManager.extractBestMediaReference(
             urlCandidates = doc.getAllStrings(
                 "receiptImageUrl", "receipt_image_url", "receiptUrl", "receipt_url",
+                "receiptDownloadUrl", "receipt_download_url",
                 "customerReceiptUrl", "customer_receipt_url", "customerReceiptImageUrl", "customer_receipt_image_url",
-                "invoiceImageUrl", "invoice_image_url", "receiptImage", "receipt_image",
+                "confirmationImageUrl", "confirmation_image_url", "confirmationPhotoUrl", "confirmation_photo_url",
+                "confirmationReceiptUrl", "confirmation_receipt_url",
+                "invoiceImageUrl", "invoice_image_url", "invoicePhotoUrl", "invoice_photo_url",
+                "receiptImage", "receipt_image", "receiptPhoto", "receipt_photo",
                 "receiptPhotoUrl", "receipt_photo_url", "invoiceUrl", "invoice_url",
+                "billImageUrl", "bill_image_url", "billUrl", "bill_url",
                 "orderImageUrl", "order_image_url", "orderReceiptUrl", "order_receipt_url",
-                "deliveryReceiptUrl", "delivery_receipt_url", "proofImageUrl", "proof_image_url",
-                "receipt"
+                "orderReceiptImageUrl", "order_receipt_image_url",
+                "deliveryReceiptUrl", "delivery_receipt_url", "deliveryReceiptImageUrl", "delivery_receipt_image_url",
+                "proofImageUrl", "proof_image_url", "receipt"
             ) + doc.getNestedStrings(
-                "receipt", "url", "downloadUrl", "imageUrl", "receiptImageUrl"
+                "receipt", "url", "downloadUrl", "imageUrl", "receiptImageUrl", "photoUrl"
             ) + doc.getNestedStrings(
-                "customerDetails", "receiptImageUrl", "receiptUrl", "receiptImage"
+                "customerDetails", "receiptImageUrl", "receiptUrl", "receiptImage", "receiptPhotoUrl", "confirmationImageUrl"
+            ) + doc.getNestedStrings(
+                "confirmation", "receiptImageUrl", "receiptUrl", "imageUrl", "photoUrl"
             ),
             pathCandidates = doc.getAllStrings(
                 "receiptImagePath", "receipt_image_path", "receiptStoragePath", "receipt_storage_path",
                 "receiptPath", "receipt_path", "customerReceiptPath", "customer_receipt_path",
+                "confirmationImagePath", "confirmation_image_path", "confirmationStoragePath", "confirmation_storage_path",
+                "confirmationReceiptPath", "confirmation_receipt_path",
                 "receiptPhotoPath", "receipt_photo_path", "orderImagePath", "order_image_path",
-                "orderReceiptPath", "order_receipt_path", "invoiceImagePath", "invoice_image_path",
-                "deliveryReceiptPath", "delivery_receipt_path", "proofImagePath", "proof_image_path"
+                "orderReceiptPath", "order_receipt_path", "orderReceiptImagePath", "order_receipt_image_path",
+                "orderReceiptStoragePath", "order_receipt_storage_path",
+                "invoiceImagePath", "invoice_image_path", "invoicePhotoPath", "invoice_photo_path",
+                "invoiceStoragePath", "invoice_storage_path", "billImagePath", "bill_image_path", "billPath", "bill_path",
+                "deliveryReceiptPath", "delivery_receipt_path", "deliveryReceiptImagePath", "deliveryReceiptStoragePath",
+                "proofImagePath", "proof_image_path"
             ) + doc.getNestedStrings(
-                "receipt", "storagePath", "path", "receiptImagePath"
+                "receipt", "storagePath", "path", "receiptImagePath", "receiptStoragePath"
             ) + doc.getNestedStrings(
-                "customerDetails", "receiptImagePath", "receiptStoragePath", "receiptPath"
+                "customerDetails", "receiptImagePath", "receiptStoragePath", "receiptPath", "confirmationImagePath"
+            ) + doc.getNestedStrings(
+                "confirmation", "storagePath", "path", "receiptStoragePath", "receiptImagePath"
             )
         )
         val receiptUrl = receiptMedia.displayableUrl
@@ -1793,7 +1855,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         val reachedStore = doc.safeBoolean("captainReachedStore") ?: (mappedStatus == "وصل المتجر")
         val pickedUp = doc.safeBoolean("orderPickedUp") ?: (mappedStatus in listOf("تم الاستلام", "بانتظار تأكيد البيانات", "جاري التوصيل", "تم التسليم"))
 
-        val realFirestoreId = doc.safeString("orderId") ?: doc.id
+        val realFirestoreId = doc.id.ifBlank { doc.safeString("orderId").orEmpty() }
         val orderCode = doc.getAnyString("orderCode", "code") ?: ""
 
         val isCaptainAssignedNow = captName.isNotBlank() &&
@@ -2586,7 +2648,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun checkAndListenToRestaurantSubscription() {
+    fun checkAndListenToRestaurantSubscription(triggerInitialServerRefresh: Boolean = true) {
         val currentUser = safeCurrentUser()
         val uid = currentUser?.uid ?: run {
             latestSubscriptionSnapshot = RawSubscriptionSnapshot()
@@ -2783,7 +2845,9 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         )
 
         if (isOnlineNow) {
-            refreshSubscriptionFromServer(uid)
+            if (triggerInitialServerRefresh) {
+                refreshSubscriptionFromServer(uid)
+            }
             refreshPaymentsAndRequestsFromServer(uid)
         }
     }
@@ -2981,15 +3045,23 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun refreshSubscriptionFromServer(uid: String = safeCurrentUser()?.uid.orEmpty()) {
+    fun refreshSubscriptionFromServer(
+        uid: String = safeCurrentUser()?.uid.orEmpty(),
+        forceManual: Boolean = false
+    ) {
         if (uid.isBlank() || !NetworkHelper.isOnline.value) return
-        viewModelScope.launch {
+        subscriptionRefreshCoordinator.launchOrCoalesce(
+            scope = viewModelScope,
+            uid = uid,
+            forceManual = forceManual
+        ) { targetUid ->
+            if (!NetworkHelper.isOnline.value) return@launchOrCoalesce
             if (!hasVerifiedServerSubscriptionOnce) {
                 isInitialSubscriptionCheckInProgress = true
                 recomputeSubscriptionState()
             }
             try {
-                val result = subscriptionRepository.fetchAuthoritativeSubscription(uid)
+                val result = subscriptionRepository.fetchAuthoritativeSubscription(targetUid)
                 if (result.subscriptionSnapshot != null) {
                     // Authoritative Source.SERVER result always replaces potentially stale state
                     latestSubscriptionSnapshot = result.subscriptionSnapshot
@@ -3004,9 +3076,11 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                     val accountType = merchSnap.safeString("accountType")?.trim()?.lowercase()
                     val role = merchSnap.safeString("role")?.trim()?.lowercase()
                     if (accountType == "merchant" || (accountType.isNullOrBlank() && role == "merchant")) {
-                        _restaurantProfile.value = mapDocToRestaurantProfile(merchSnap, uid)
+                        _restaurantProfile.value = mapDocToRestaurantProfile(merchSnap, targetUid)
                         latestMerchantSubSnapshot = SubscriptionSyncResolver.fromFirestoreSnapshot(merchSnap)
                     }
+                } else if (result.merchantSnapshot?.exists == true) {
+                    latestMerchantSubSnapshot = result.merchantSnapshot
                 }
                 if (result.activeCaptainsCount != null) {
                     lastServerActiveCaptainsCount = result.activeCaptainsCount
@@ -3021,19 +3095,25 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                     Log.e(
                         "OrderViewModel",
                         "Subscription verification failed [${result.errorCode ?: "UNKNOWN_ERROR"}] " +
-                            "at ${result.errorSource ?: "unknown source"}: ${result.errorMessage}"
+                            "at ${result.errorSource ?: "unknown source"} | " +
+                            "${result.diagnostics?.toSafeSummaryString() ?: result.errorMessage}"
                     )
                 }
                 recomputeSubscriptionState()
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e("OrderViewModel", "Server subscription verification failed (will retry on reconnect)", e)
+                val detail = inspectSubscriptionVerificationError(e)
+                Log.e(
+                    "OrderViewModel",
+                    "Server subscription verification failed [${detail.errorCode}] root=${detail.rootCauseClass} msg=${detail.safeMessage}",
+                    e
+                )
                 isInitialSubscriptionCheckInProgress = false
                 if (!NetworkHelper.isOnline.value) {
                     hasVerifiedServerSubscriptionOnce = false
                 } else if (!hasVerifiedServerSubscriptionOnce) {
-                    latestSubscriptionServerError = "تعذر التحقق من حالة الاشتراك مع السيرفر. يرجى التحقق من الاتصال والمحاولة مرة أخرى."
+                    latestSubscriptionServerError = "تعذر التحقق من حالة الاشتراك مع السيرفر. رمز التشخيص: ${detail.errorCode}."
                 }
                 recomputeSubscriptionState()
             }
@@ -3354,13 +3434,14 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
 
     fun recheckSubscription() {
         hasVerifiedServerSubscriptionOnce = false
-        checkAndListenToRestaurantSubscription()
-        refreshSubscriptionFromServer()
+        checkAndListenToRestaurantSubscription(triggerInitialServerRefresh = false)
+        refreshSubscriptionFromServer(forceManual = true)
         refreshPaymentsAndRequestsFromServer()
         loadVodafoneCashSettings()
     }
 
     fun clearListeners() {
+        subscriptionRefreshCoordinator.cancelAll()
         profileListener?.remove()
         profileListener = null
         merchantProfileListener?.remove()
@@ -3433,6 +3514,8 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         captainLookupTimestampMs.clear()
         storagePathLookupTimestampMs.clear()
         resolvedOrderStoragePhotoCache.clear()
+        discoveredOrderReceiptCache.clear()
+        receiptDiscoveryTimestampMs.clear()
         notifiedAwaitingConfirmationKeys.clear()
         orderSubmissionInFlight.set(false)
         _isSubmittingOrder.value = false

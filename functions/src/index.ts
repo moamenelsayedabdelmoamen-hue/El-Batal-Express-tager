@@ -4021,23 +4021,113 @@ export const getMerchantOrderImageUrl = functions
       throw new functions.https.HttpsError("permission-denied", "مسار التخزين المطلوب غير مسموح به.");
     }
 
-    const bucket = admin.storage().bucket();
-    const file = bucket.file(rawStoragePath);
-    const [exists] = await file.exists();
-    if (!exists) {
+    const projectId =
+      process.env.GCLOUD_PROJECT ||
+      process.env.GCP_PROJECT ||
+      admin.app().options.projectId ||
+      "el-batal-express-956ae";
+    const defaultBucket = admin.storage().bucket();
+    const bucketCandidates = Array.from(
+      new Set(
+        [
+          defaultBucket.name,
+          `${projectId}.firebasestorage.app`,
+          `${projectId}.appspot.com`
+        ].filter((name): name is string => Boolean(name && name.trim()))
+      )
+    );
+
+    let matchedBucketName = "";
+    let matchedFile: ReturnType<ReturnType<typeof admin.storage>["bucket"]>["file"] extends (
+      name: string
+    ) => infer F
+      ? F | null
+      : any = null;
+
+    for (const bucketName of bucketCandidates) {
+      const bucket = admin.storage().bucket(bucketName);
+      const exactFile = bucket.file(rawStoragePath);
+      try {
+        const [exists] = await exactFile.exists();
+        if (exists) {
+          matchedBucketName = bucketName;
+          matchedFile = exactFile;
+          break;
+        }
+      } catch (err: any) {
+        console.warn(`[getMerchantOrderImageUrl] exists check failed on ${bucketName}: ${err?.message || err}`);
+      }
+    }
+
+    // If the exact filename wasn't found, search strictly within the already-authorized folder prefix
+    if (!matchedFile) {
+      const fallbackPrefix = captainProfileMatch
+        ? `captains/${captainProfileMatch[1]}/profile/`
+        : receiptMatch
+          ? `orders/${receiptMatch[1]}/receipts/`
+          : "";
+      const allowRegex = captainProfileMatch ? CAPTAIN_PROFILE_PATH_REGEX : ORDER_RECEIPT_PATH_REGEX;
+      if (fallbackPrefix) {
+        for (const bucketName of bucketCandidates) {
+          try {
+            const bucket = admin.storage().bucket(bucketName);
+            const [files] = await bucket.getFiles({ prefix: fallbackPrefix, maxResults: 10 });
+            const validFiles = files.filter((f) => allowRegex.test(f.name));
+            if (validFiles.length > 0) {
+              validFiles.sort((a, b) => {
+                const ta = Date.parse(String(a.metadata?.updated || a.metadata?.timeCreated || "")) || 0;
+                const tb = Date.parse(String(b.metadata?.updated || b.metadata?.timeCreated || "")) || 0;
+                return tb - ta;
+              });
+              matchedBucketName = bucketName;
+              matchedFile = validFiles[0];
+              break;
+            }
+          } catch (err: any) {
+            console.warn(`[getMerchantOrderImageUrl] prefix search failed on ${bucketName}: ${err?.message || err}`);
+          }
+        }
+      }
+    }
+
+    if (!matchedFile || !matchedBucketName) {
       throw new functions.https.HttpsError("not-found", "ملف الصورة غير موجود في التخزين.");
     }
 
     const expiresAtMs = Date.now() + 15 * 60 * 1000;
-    const [signedUrl] = await file.getSignedUrl({
-      version: "v4",
-      action: "read",
-      expires: expiresAtMs
-    });
+    let resolvedUrl = "";
+
+    try {
+      const [signedUrl] = await matchedFile.getSignedUrl({
+        version: "v4",
+        action: "read",
+        expires: expiresAtMs
+      });
+      resolvedUrl = signedUrl;
+    } catch (signErr: any) {
+      console.warn(
+        `[getMerchantOrderImageUrl] getSignedUrl unavailable (${signErr?.message || signErr}); falling back to Firebase download token URL.`
+      );
+      const [meta] = await matchedFile.getMetadata();
+      const rawTokens = String(meta?.metadata?.firebaseStorageDownloadTokens || "").trim();
+      let downloadToken = rawTokens.split(",").map((t) => t.trim()).find((t) => t.length > 0) || "";
+      if (!downloadToken) {
+        downloadToken = crypto.randomUUID();
+        await matchedFile.setMetadata({
+          metadata: {
+            ...(meta?.metadata || {}),
+            firebaseStorageDownloadTokens: downloadToken
+          }
+        });
+      }
+      resolvedUrl =
+        `https://firebasestorage.googleapis.com/v0/b/${encodeURIComponent(matchedBucketName)}/o/` +
+        `${encodeURIComponent(matchedFile.name)}?alt=media&token=${encodeURIComponent(downloadToken)}`;
+    }
 
     return {
-      url: signedUrl,
-      storagePath: rawStoragePath,
+      url: resolvedUrl,
+      storagePath: matchedFile.name,
       expiresAtMs
     };
   });

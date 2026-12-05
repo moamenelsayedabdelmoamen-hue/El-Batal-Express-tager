@@ -461,3 +461,98 @@ test("Ongoing orders, Captain delivery workflow, Captain earnings protection, an
     .firestore();
   await assertFails(unverifiedMerchDb.collection("subscriptions").doc(MERCHANT_A).get());
 });
+
+test("subscription_packages and subscription_history allow scoped merchant reads and block all merchant writes", async () => {
+  await seedMerchant(MERCHANT_A, "merchanta@example.com");
+  await seedMerchant(MERCHANT_B, "merchantb@example.com");
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("admins").doc(ADMIN_UID).set({
+      role: "admin",
+      emailVerified: true,
+      status: "approved",
+    });
+    await db.collection("captains").doc(CAPTAIN_UID).set({
+      uid: CAPTAIN_UID,
+      name: "كابتن أحمد",
+      role: "captain",
+      status: "approved",
+    });
+    await db.collection("subscription_packages").doc("pkg_active").set({
+      name: "الباقة الأساسية",
+      priceEgp: 350,
+      maxCaptains: 2,
+      isActive: true,
+    });
+    await db.collection("subscription_packages").doc("pkg_hidden").set({
+      name: "باقة معطلة",
+      priceEgp: 999,
+      maxCaptains: 10,
+      isActive: false,
+    });
+    await db.collection("subscription_history").doc("hist_a_1").set({
+      merchantId: MERCHANT_A,
+      planId: "pkg_active",
+      status: "expired",
+    });
+    await db.collection("subscription_history").doc("hist_b_1").set({
+      merchantId: MERCHANT_B,
+      planId: "pkg_active",
+      status: "expired",
+    });
+  });
+
+  const merchADb = testEnv
+    .authenticatedContext(MERCHANT_A, { email: "merchanta@example.com", email_verified: true })
+    .firestore();
+  const captainDb = testEnv
+    .authenticatedContext(CAPTAIN_UID, { email: "cap@example.com", email_verified: true })
+    .firestore();
+  const adminDb = testEnv
+    .authenticatedContext(ADMIN_UID, { email: "admin@elbatalexpress.com", email_verified: true })
+    .firestore();
+
+  // Active subscription_packages query succeeds for authenticated merchant; inactive/writes fail
+  await assertSucceeds(
+    merchADb.collection("subscription_packages").where("isActive", "==", true).get()
+  );
+  await assertSucceeds(merchADb.collection("subscription_packages").doc("pkg_active").get());
+  await assertFails(merchADb.collection("subscription_packages").doc("pkg_hidden").get());
+  await assertFails(
+    merchADb.collection("subscription_packages").doc("pkg_forged").set({
+      name: "مجانية",
+      priceEgp: 0,
+      maxCaptains: 99,
+      isActive: true,
+    })
+  );
+  await assertFails(
+    merchADb.collection("subscription_packages").doc("pkg_active").update({ priceEgp: 1 })
+  );
+
+  // Own subscription_history query succeeds; other merchant's history & all merchant writes fail
+  await assertSucceeds(
+    merchADb.collection("subscription_history").where("merchantId", "==", MERCHANT_A).get()
+  );
+  await assertSucceeds(merchADb.collection("subscription_history").doc("hist_a_1").get());
+  await assertFails(merchADb.collection("subscription_history").doc("hist_b_1").get());
+  await assertFails(
+    merchADb.collection("subscription_history").doc("hist_forged").set({
+      merchantId: MERCHANT_A,
+      status: "active",
+    })
+  );
+  await assertFails(merchADb.collection("subscription_history").doc("hist_a_1").delete());
+
+  // Captain cannot read packages or merchant subscription history
+  await assertFails(captainDb.collection("subscription_packages").doc("pkg_active").get());
+  await assertFails(captainDb.collection("subscription_history").doc("hist_a_1").get());
+
+  // Admin retains full read & write access
+  await assertSucceeds(adminDb.collection("subscription_packages").doc("pkg_hidden").get());
+  await assertSucceeds(
+    adminDb.collection("subscription_packages").doc("pkg_active").update({ priceEgp: 400 })
+  );
+  await assertSucceeds(adminDb.collection("subscription_history").doc("hist_b_1").get());
+});
+
