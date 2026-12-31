@@ -643,14 +643,17 @@ object FirebaseStorageManager {
                     ""
                 }
             }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            // Release concurrent callers only on cancellation; successful callers
+            // must receive the actual URL below.
+            deferred.complete("")
+            throw ce
+        } catch (resolutionError: Exception) {
+            safeLogE("Unexpected Storage URL resolution failure for '$logPath': ${classifyStorageException(resolutionError)}")
+            deferred.complete("")
+            ""
         } finally {
-            // Always release callers waiting on this shared resolution. If the
-            // resolving coroutine is cancelled, leaving the Deferred incomplete
-            // would strand concurrent image requests indefinitely.
             inFlightStorageResolutions.remove(cacheKey, deferred)
-            if (!deferred.isCompleted) {
-                deferred.complete("")
-            }
         }
 
         deferred.complete(resolvedUrl)
