@@ -28,4 +28,4 @@ jobs:
       - name: Install Firebase test dependencies
         run: npm install --no-save firebase-tools @firebase/rules-unit-testing firebase
       - name: Execute Firestore security rules tests
-        run: firebase emulators:exec --only firestore --project demo-no-project "node --test firestore.test.js"
+        run: npx firebase-tools emulators:exec --only firestore --project demo-no-project "node --test firestore.test.js"
