@@ -5329,46 +5329,17 @@ fun OrderManagementSection(
         }
     }
 
-    var selectedDateString by remember { mutableStateOf("") }
-    var showDatePickerDialog by remember { mutableStateOf(false) }
     // Keep history rendering bounded so large archives do not compose every card at once.
     // Older orders remain reachable through the explicit load-more action below.
     // Key the state to the active filter so it resets during the same composition,
     // before rendering the newly selected tab/date/filter.
-    var visibleOrdersLimit by remember(activeTab, activeFilter, selectedDateString, showTabs) {
+    var visibleOrdersLimit by remember(activeTab, activeFilter, showTabs) {
         mutableIntStateOf(20)
     }
 
     val todayDateString = remember {
         val sdf = SimpleDateFormat("dd MMMM yyyy", Locale("ar"))
         sdf.format(Date())
-    }
-
-    if (showDatePickerDialog) {
-        val datePickerState = rememberDatePickerState()
-        DatePickerDialog(
-            onDismissRequest = { showDatePickerDialog = false },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        datePickerState.selectedDateMillis?.let { millis ->
-                            val sdf = SimpleDateFormat("dd MMMM yyyy", Locale("ar"))
-                            selectedDateString = sdf.format(Date(millis))
-                        }
-                        showDatePickerDialog = false
-                    }
-                ) {
-                    Text("موافق", fontWeight = FontWeight.Bold, color = Primary)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showDatePickerDialog = false }) {
-                    Text("إلغاء")
-                }
-            }
-        ) {
-            DatePicker(state = datePickerState)
-        }
     }
 
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -5429,117 +5400,6 @@ fun OrderManagementSection(
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = if (isPrevious) FontWeight.ExtraBold else FontWeight.Medium
                         )
-                    }
-                }
-            }
-        }
-
-        // 📁 2. Previous Orders Date Picker Tool
-        if (showTabs && activeTab == OrderTab.PREVIOUS) {
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 12.dp),
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
-                border = BorderStroke(1.2.dp, Primary.copy(alpha = 0.6f))
-            ) {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column {
-                            Text(
-                                text = "📅 " + stringResource(R.string.select_date_title),
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = if (selectedDateString.isBlank()) "كل التواريخ (جميع الطلبات السابقة)" else selectedDateString,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = Primary
-                            )
-                        }
-
-                        Button(
-                            onClick = { showDatePickerDialog = true },
-                            colors = ButtonDefaults.buttonColors(containerColor = Primary),
-                            shape = RoundedCornerShape(12.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            modifier = Modifier.height(40.dp)
-                        ) {
-                            Text(
-                                text = stringResource(R.string.select_date),
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    val dynamicDateList = remember {
-                        val sdf = java.text.SimpleDateFormat("dd MMMM yyyy", java.util.Locale("ar"))
-                        (0..4).map { daysAgo ->
-                            val cal = java.util.Calendar.getInstance()
-                            cal.add(java.util.Calendar.DAY_OF_YEAR, -daysAgo)
-                            sdf.format(cal.time)
-                        }
-                    }
-
-                    // Quick Date Chips (including "كل التواريخ")
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        val allSelected = selectedDateString.isBlank()
-                        FilterChip(
-                            selected = allSelected,
-                            onClick = { selectedDateString = "" },
-                            label = {
-                                Text(
-                                    text = "كل التواريخ",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontWeight = if (allSelected) FontWeight.Bold else FontWeight.Normal
-                                )
-                            },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = Primary,
-                                selectedLabelColor = Color.White,
-                                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-                            ),
-                            shape = RoundedCornerShape(10.dp)
-                        )
-
-                        dynamicDateList.forEach { dateStr ->
-                            val isSelected = selectedDateString == dateStr
-                            FilterChip(
-                                selected = isSelected,
-                                onClick = { selectedDateString = dateStr },
-                                label = {
-                                    Text(
-                                        text = dateStr,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
-                                    )
-                                },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = Primary,
-                                    selectedLabelColor = Color.White,
-                                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-                                ),
-                                shape = RoundedCornerShape(10.dp)
-                            )
-                        }
                     }
                 }
             }
@@ -5656,8 +5516,8 @@ fun OrderManagementSection(
             }
         }
 
-        // 🔍 4. Filter Orders by Tab, Selected Date, and Status
-        val tabFilteredOrders = remember(orders, activeTab, selectedDateString, todayDateString, showTabs) {
+        // 🔍 4. Filter Orders by Tab and Status
+        val tabFilteredOrders = remember(orders, activeTab, todayDateString, showTabs) {
             if (!showTabs) {
                 // Home Screen: Show all orders so active, completed, and cancelled filters work accurately
                 orders
@@ -5668,14 +5528,9 @@ fun OrderManagementSection(
                     it.orderDate.contains(todayDateString) || isOrderInProgress(it.status)
                 }
             } else {
-                // A selected day must show only that day's orders. With no date selected,
-                // show the previous-order history, excluding today's orders.
-                if (selectedDateString.isNotBlank()) {
-                    orders.filter { it.orderDate.contains(selectedDateString) }
-                } else {
-                    orders.filter {
-                        isOrderCompleted(it.status) || isOrderCancelled(it.status) || !it.orderDate.contains(todayDateString)
-                    }
+                // Previous Orders tab: show the complete history, excluding today's orders.
+                orders.filter {
+                    isOrderCompleted(it.status) || isOrderCancelled(it.status) || !it.orderDate.contains(todayDateString)
                 }
             }
         }
@@ -5740,7 +5595,7 @@ fun OrderManagementSection(
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = if (orders.isEmpty()) "لم يتم تسجيل أو إنشاء أي طلبات لهذا الحساب حتى الآن. يمكنك البدء بطلب كابتن توصيل جديد الآن." else if (activeTab == OrderTab.PREVIOUS) "لم يتم تسجيل أي طلبات في تاريخ $selectedDateString. يمكنك اختيار يوم آخر من أداة التواريخ أعلاه." else "لم يتم العثور على طلبات لهذا التصنيف. اضغط على أزرار الفلتر أو أضف طلباً جديداً.",
+                        text = if (orders.isEmpty()) "لم يتم تسجيل أو إنشاء أي طلبات لهذا الحساب حتى الآن. يمكنك البدء بطلب كابتن توصيل جديد الآن." else if (activeTab == OrderTab.PREVIOUS) "لا توجد طلبات سابقة مطابقة حالياً." else "لم يتم العثور على طلبات لهذا التصنيف. اضغط على أزرار الفلتر أو أضف طلباً جديداً.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = androidx.compose.ui.text.style.TextAlign.Center
