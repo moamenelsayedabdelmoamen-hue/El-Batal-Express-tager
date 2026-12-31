@@ -389,7 +389,9 @@ test("Ongoing orders, Captain delivery workflow, Captain earnings protection, an
   // Ongoing order remains readable & confirmable by Merchant even after subscription suspension
   await assertSucceeds(merchDb.collection("orders").doc("ord_active").get());
   await assertSucceeds(merchDb.collection("orders").doc("ord_legacy_rest").get());
-  await assertSucceeds(
+  // Merchant confirmation/rejection is server-authoritative and must use merchantConfirmOrder.
+  // Direct client writes to these protected order lifecycle fields are intentionally denied.
+  await assertFails(
     merchDb.collection("orders").doc("ord_active").update({ customerDetailsConfirmed: true })
   );
 
@@ -409,9 +411,12 @@ test("Ongoing orders, Captain delivery workflow, Captain earnings protection, an
   await assertFails(
     merchDb.collection("orders").doc("ord_active").update({ capacityReleased: true })
   );
+  await assertFails(
+    merchDb.collection("orders").doc("ord_active").update({ capacityReleasedAt: new Date() })
+  );
 
-  // Merchant CAN still cancel an unassigned pending order
-  await assertSucceeds(
+  // Direct client cancellation is server-authoritative and must use merchantCancelOrder.
+  await assertFails(
     merchDb.collection("orders").doc("ord_pending").update({
       status: "cancelled",
       cancelReason: "إلغاء التاجر",
@@ -500,6 +505,15 @@ test("subscription_packages and subscription_history allow scoped merchant reads
       planId: "pkg_active",
       status: "expired",
     });
+    await db.collection("payments").doc("payment_a_1").set({
+      merchantId: MERCHANT_A,
+      amount: 350,
+      status: "paid",
+    });
+    await db.collection("manual_subscription_requests").doc("request_a_1").set({
+      merchantId: MERCHANT_A,
+      status: "pending_review",
+    });
   });
 
   const merchADb = testEnv
@@ -510,6 +524,9 @@ test("subscription_packages and subscription_history allow scoped merchant reads
     .firestore();
   const adminDb = testEnv
     .authenticatedContext(ADMIN_UID, { email: "admin@elbatalexpress.com", email_verified: true })
+    .firestore();
+  const unverifiedMerchDb = testEnv
+    .authenticatedContext(MERCHANT_A, { email: "merchanta@example.com", email_verified: false })
     .firestore();
 
   // Active subscription_packages query succeeds for authenticated merchant; inactive/writes fail
@@ -536,6 +553,11 @@ test("subscription_packages and subscription_history allow scoped merchant reads
   );
   await assertSucceeds(merchADb.collection("subscription_history").doc("hist_a_1").get());
   await assertFails(merchADb.collection("subscription_history").doc("hist_b_1").get());
+  // Unverified merchant accounts cannot read private subscription or billing records.
+  await assertFails(unverifiedMerchDb.collection("subscriptions").doc(MERCHANT_A).get());
+  await assertFails(unverifiedMerchDb.collection("subscription_history").doc("hist_a_1").get());
+  await assertFails(unverifiedMerchDb.collection("payments").doc("payment_a_1").get());
+  await assertFails(unverifiedMerchDb.collection("manual_subscription_requests").doc("request_a_1").get());
   await assertFails(
     merchADb.collection("subscription_history").doc("hist_forged").set({
       merchantId: MERCHANT_A,
