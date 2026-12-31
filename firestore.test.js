@@ -389,8 +389,8 @@ test("Ongoing orders, Captain delivery workflow, Captain earnings protection, an
   // Ongoing order remains readable & confirmable by Merchant even after subscription suspension
   await assertSucceeds(merchDb.collection("orders").doc("ord_active").get());
   await assertSucceeds(merchDb.collection("orders").doc("ord_legacy_rest").get());
-  // Confirmation of customer details on an assigned order is server-authoritative.
-  await assertFails(
+  // Merchant may confirm customer details on an assigned order; status and delivery transitions remain server-only.
+  await assertSucceeds(
     merchDb.collection("orders").doc("ord_active").update({ customerDetailsConfirmed: true })
   );
 
