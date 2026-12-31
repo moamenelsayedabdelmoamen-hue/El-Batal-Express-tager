@@ -4,6 +4,7 @@ on:
     paths:
       - "firestore.rules"
       - "storage.rules"
+      - "storage.test.js"
       - "firestore.test.js"
       - "firebase.json"
       - ".github/workflows/firebase-rules.yml"
@@ -28,4 +29,4 @@ jobs:
       - name: Install Firebase test dependencies
         run: npm install --no-save firebase-tools @firebase/rules-unit-testing firebase
       - name: Execute Firestore security rules tests
-        run: npx firebase-tools emulators:exec --only firestore --project demo-no-project "node --test firestore.test.js"
+        run: npx firebase-tools emulators:exec --only firestore,storage --project demo-no-project "node --test firestore.test.js storage.test.js"
