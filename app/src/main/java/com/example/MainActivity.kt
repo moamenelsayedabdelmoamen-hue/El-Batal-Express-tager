@@ -130,6 +130,16 @@ class MainActivity : ComponentActivity() {
     const val START_DESTINATION_INBOX = "merchant_inbox"
   }
 
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    if (intent.getStringExtra(EXTRA_START_DESTINATION) == START_DESTINATION_INBOX) {
+      // Recreate the Compose navigation host so a notification tap can open the inbox
+      // even when the existing activity is already at the top of the task.
+      recreate()
+    }
+  }
+
   private fun safeCurrentFirebaseUser(): com.google.firebase.auth.FirebaseUser? = try {
     Firebase.auth.currentUser
   } catch (e: Exception) {
