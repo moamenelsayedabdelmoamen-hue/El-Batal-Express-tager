@@ -84,7 +84,8 @@ class MerchantMessagingService : FirebaseMessagingService() {
             body = body,
             notificationId = dedupeValue.hashCode(),
             orderId = orderId,
-            inboxNotificationId = data["notificationId"]
+            inboxNotificationId = data["notificationId"],
+            imageUrl = message.notification?.imageUrl?.toString() ?: data["imageUrl"]
         )
 
         if (normalizedType.startsWith("SUBSCRIPTION_")) {
