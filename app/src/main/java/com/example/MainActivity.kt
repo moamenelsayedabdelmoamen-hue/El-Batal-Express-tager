@@ -307,6 +307,7 @@ class MainActivity : ComponentActivity() {
                   },
                   onEmailVerified = { merchant ->
                     orderViewModel.applyAuthenticatedMerchant(merchant)
+                    com.example.notification.MerchantMessagingService.onMerchantSessionStarted(merchant.uid)
                     orderViewModel.listenToFirestore()
                     navController.navigate(RestaurantDashboardRoute) {
                       popUpTo(0) { inclusive = true }
