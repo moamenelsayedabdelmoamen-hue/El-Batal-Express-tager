@@ -289,6 +289,7 @@ class MainActivity : ComponentActivity() {
                 LoginScreen(
                   onLoginSuccess = { merchant ->
                     orderViewModel.applyAuthenticatedMerchant(merchant)
+                    com.example.notification.MerchantMessagingService.onMerchantSessionStarted(merchant.uid)
                     orderViewModel.listenToFirestore()
                     navController.navigate(RestaurantDashboardRoute) {
                       popUpTo(LoginRoute) { inclusive = true }
@@ -389,6 +390,7 @@ class MainActivity : ComponentActivity() {
                     when (sessionResult) {
                       is com.example.auth.MerchantSignInResult.Success -> {
                         orderViewModel.applyAuthenticatedMerchant(sessionResult.merchant)
+                        com.example.notification.MerchantMessagingService.onMerchantSessionStarted(sessionResult.merchant.uid)
                         orderViewModel.listenToFirestore()
                       }
                       is com.example.auth.MerchantSignInResult.EmailNotVerified,
