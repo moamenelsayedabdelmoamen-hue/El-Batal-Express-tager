@@ -25,6 +25,8 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.SetOptions
+import com.example.notification.MerchantMessagingService
+import com.example.storage.FirebaseStorageManager
 import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.firestore
 import com.example.db.safeBoolean
@@ -907,6 +909,20 @@ object MerchantAuthManager {
      * Signs out from Firebase Authentication and clears Credential Manager session.
      */
     suspend fun signOutMerchant(context: Context) {
+        // Detach the device token while Firebase Auth still identifies the outgoing merchant.
+        val outgoingUid = runCatching { backend.currentUser()?.uid.orEmpty() }.getOrDefault("")
+        if (outgoingUid.isNotBlank()) {
+            runCatching {
+                MerchantMessagingService.clearCurrentFcmTokenForMerchant(outgoingUid)
+            }.onFailure {
+                safeLogW("FCM token cleanup before merchant sign-out failed: ${it.message}")
+            }
+        }
+
+        // Signed/authorized image URLs must not survive an account switch on a shared device.
+        runCatching { FirebaseStorageManager.clearResolvedStorageUrlCache() }
+            .onFailure { safeLogW("Storage cache cleanup during sign-out failed: ${it.message}") }
+
         backend.signOut(context)
         safeLogD("Merchant successfully signed out.")
     }
