@@ -84,14 +84,18 @@ test("Merchant identity is not inferred from a non-merchant document in merchant
   );
 });
 
-test("Captain can upload a validated profile image but cannot upload private documents as a merchant", async () => {
+test("Captain can upload their validated profile and private document; merchant cannot upload captain documents", async () => {
   await seedAccount(CAPTAIN_UID, "captains", { accountType: "captain" });
+  await seedAccount(MERCHANT_A, "merchants", { accountType: "merchant" });
   const captainStorage = testEnv.authenticatedContext(CAPTAIN_UID, { email_verified: true }).storage();
   await assertSucceeds(
     captainStorage.ref(`captains/${CAPTAIN_UID}/profile/profile.jpg`).put(pngBytes, imageMetadata)
   );
-  await assertFails(
+  await assertSucceeds(
     captainStorage.ref(`captains/${CAPTAIN_UID}/documents/id_front.jpg`).put(pngBytes, imageMetadata)
+  );
+  await assertFails(
+    merchantContext(MERCHANT_A).ref(`captains/${CAPTAIN_UID}/documents/id_front.jpg`).put(pngBytes, imageMetadata)
   );
 });
 
