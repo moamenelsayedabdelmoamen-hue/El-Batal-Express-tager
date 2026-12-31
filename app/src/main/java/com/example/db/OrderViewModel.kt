@@ -577,17 +577,19 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val geoPoint = GeoPoint(lat, lng)
-        _restaurantProfile.value = _restaurantProfile.value.copy(
-            location = geoPoint,
-            latitude = lat,
-            longitude = lng
-        )
         val currentUser = Firebase.auth.currentUser
         if (currentUser == null || !currentUser.isEmailVerified || currentUser.uid != ownerUid) {
             onComplete?.invoke(false)
             return
         }
         val uid = ownerUid
+        if (_restaurantProfile.value.uid == uid || _restaurantProfile.value.ownerId == uid) {
+            _restaurantProfile.value = _restaurantProfile.value.copy(
+                location = geoPoint,
+                latitude = lat,
+                longitude = lng
+            )
+        }
         viewModelScope.launch {
             if (!isCurrentMerchantSession(uid)) return@launch
             try {
@@ -610,6 +612,8 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                 if (!isCurrentMerchantSession(uid)) return@launch
                 _snackbarMessage.value = "تم حفظ موقع المتجر بنجاح"
                 onComplete?.invoke(true)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 if (!isCurrentMerchantSession(uid)) return@launch
                 Log.e("OrderViewModel", "Failed to update merchant location: ${e.message}", e)
@@ -2659,7 +2663,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                         "uid" to uid,
                         "name" to finalName,
                         "phone" to phone.trim(),
-                        "email" to (currentUser.email ?: ""),
+                        "email" to ownerEmail,
                         "address" to address.trim(),
                         "category" to finalCategory,
                         "locationUrl" to cleanLocationUrl,
@@ -2709,6 +2713,8 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                 Log.e("FIREBASE_DEBUG", "TIMEOUT_ERROR: $timeoutError", timeoutEx)
                 _errorMessage.value = timeoutError
                 _isSaveSuccess.value = false
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 if (!isCurrentMerchantSession(uid)) return@launch
                 Log.e("FIREBASE_DEBUG", "FIRESTORE_WRITE_EXCEPTION: ${e.javaClass.simpleName} - ${e.message}", e)
@@ -3647,6 +3653,8 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         _errorMessage.value = null
         _pushNotificationState.value = null
         _latestCreatedOrderCode.value = null
+        _isSaving.value = false
+        _isSaveSuccess.value = false
     }
 }
 
