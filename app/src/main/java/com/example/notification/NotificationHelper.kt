@@ -3,6 +3,7 @@ package com.example.notification
 import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.graphics.BitmapFactory
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.Context
@@ -246,7 +247,8 @@ object NotificationHelper {
         body: String,
         notificationId: Int,
         orderId: String? = null,
-        inboxNotificationId: String? = null
+        inboxNotificationId: String? = null,
+        imageUrl: String? = null
     ) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -280,16 +282,31 @@ object NotificationHelper {
                 openAppIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            val notification = NotificationCompat.Builder(context, channelId)
+            // FCM delivers the same image in the background notification payload.
+            // When the app is foregrounded, load the optional image for a BigPicture notification.
+            val imageBitmap = imageUrl?.takeIf { it.startsWith("https://") }?.let { url ->
+                runCatching {
+                    val connection = java.net.URL(url).openConnection().apply {
+                        connectTimeout = 4_000
+                        readTimeout = 4_000
+                    }
+                    connection.getInputStream().use { BitmapFactory.decodeStream(it) }
+                }.getOrNull()
+            }
+            val builder = NotificationCompat.Builder(context, channelId)
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
                 .setContentTitle(title.ifBlank { "البطل إكسبريس" })
                 .setContentText(body)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
                 .setContentIntent(pendingIntent)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setDefaults(NotificationCompat.DEFAULT_ALL)
                 .setAutoCancel(true)
-                .build()
+            if (imageBitmap != null) {
+                builder.setStyle(NotificationCompat.BigPictureStyle().bigPicture(imageBitmap).setSummaryText(body))
+            } else {
+                builder.setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            }
+            val notification = builder.build()
             val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             manager.notify(notificationId, notification)
         } catch (e: Exception) {
