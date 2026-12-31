@@ -3656,5 +3656,14 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         _isSaving.value = false
         _isSaveSuccess.value = false
     }
+
+    override fun onCleared() {
+        // Detach the Firebase Auth observer as well as every Firestore listener when
+        // this ViewModel leaves its owner. clearListeners() alone is also used on logout.
+        runCatching { Firebase.auth.removeAuthStateListener(authStateListener) }
+            .onFailure { Log.w("OrderViewModel", "Failed to remove Firebase AuthStateListener: ${it.message}") }
+        clearListeners()
+        super.onCleared()
+    }
 }
 
