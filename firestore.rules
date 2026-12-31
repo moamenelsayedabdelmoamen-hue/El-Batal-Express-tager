@@ -355,7 +355,9 @@ service cloud.firestore {
           isAdmin() ||
           (
             request.auth.uid == merchantId
-            && isMerchantAccount()
+            // We are already matching merchants/{merchantId}; inspect the existing
+            // resource directly instead of performing a redundant self-document lookup.
+            && ('accountType' in existing() && existing().accountType == 'merchant')
             && isValidMerchantDoc(incoming(), merchantId)
             && isAllowedMerchantSelfUpdateKeys()
             && (!('emailVerified' in incoming().diff(existing()).affectedKeys())
