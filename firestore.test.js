@@ -418,12 +418,12 @@ test("Ongoing orders, Captain delivery workflow, Captain earnings protection, an
     })
   );
 
-  // Assigned captain CAN read & progress delivery status
+  // Assigned captain can read the order, but all status transitions are server-authoritative.
   await assertSucceeds(captainDb.collection("orders").doc("ord_active").get());
-  await assertSucceeds(
+  await assertFails(
     captainDb.collection("orders").doc("ord_active").update({ status: "in_progress" })
   );
-  await assertSucceeds(
+  await assertFails(
     captainDb.collection("orders").doc("ord_active").update({ status: "delivered" })
   );
 
