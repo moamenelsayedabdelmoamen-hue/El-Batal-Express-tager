@@ -184,21 +184,26 @@ class MerchantMessagingService : FirebaseMessagingService() {
             }
             var resolvedToken = cachedToken
             try {
-                if (resolvedToken.isNullOrBlank() && !fcmRegistrationHardFailed) {
-                    resolvedToken = Firebase.messaging.token.await()
-                }
-                if (!resolvedToken.isNullOrBlank()) {
-                    val merchantRef = Firebase.firestore.collection("merchants").document(cleanUid)
-                    val snapshot = merchantRef.get().await()
-                    if (snapshot.exists() && snapshot.getString("fcmToken") == resolvedToken) {
-                        merchantRef.update(
-                            mapOf(
-                                "fcmToken" to FieldValue.delete(),
-                                "updatedAt" to FieldValue.serverTimestamp()
-                            )
-                        ).await()
+                kotlinx.coroutines.withTimeout(5_000L) {
+                    if (resolvedToken.isNullOrBlank() && !fcmRegistrationHardFailed) {
+                        resolvedToken = Firebase.messaging.token.await()
+                    }
+                    if (!resolvedToken.isNullOrBlank()) {
+                        val merchantRef = Firebase.firestore.collection("merchants").document(cleanUid)
+                        val snapshot = merchantRef.get().await()
+                        if (snapshot.exists() && snapshot.getString("fcmToken") == resolvedToken) {
+                            merchantRef.update(
+                                mapOf(
+                                    "fcmToken" to FieldValue.delete(),
+                                    "updatedAt" to FieldValue.serverTimestamp()
+                                )
+                            ).await()
+                        }
                     }
                 }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                if (ce !is kotlinx.coroutines.TimeoutCancellationException) throw ce
+                Log.w(TAG, "Timed out detaching merchant FCM token; continuing sign-out.")
             } catch (e: Exception) {
                 if (isHardRegistrationFailure(e)) {
                     fcmRegistrationHardFailed = true
@@ -209,7 +214,7 @@ class MerchantMessagingService : FirebaseMessagingService() {
                 lastKnownToken = null
                 if (!fcmRegistrationHardFailed && !resolvedToken.isNullOrBlank()) {
                     try {
-                        Firebase.messaging.deleteToken().await()
+                        kotlinx.coroutines.withTimeout(3_000L) { Firebase.messaging.deleteToken().await() }
                     } catch (e: Exception) {
                         if (isHardRegistrationFailure(e)) {
                             fcmRegistrationHardFailed = true
