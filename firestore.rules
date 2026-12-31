@@ -56,6 +56,14 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/merchants/$(request.auth.uid)).data.accountType == 'merchant';
     }
 
+    // Billing and subscription records are private account data and require a verified email.
+    // Keep isMerchantAccount() unchanged for onboarding/profile flows that run before verification.
+    function isVerifiedMerchantAccount() {
+      return isMerchantAccount()
+        && 'email_verified' in request.auth.token
+        && request.auth.token.email_verified == true;
+    }
+
     function isOptionalBoundedString(data, key, maxLen) {
       return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= maxLen);
     }
@@ -456,7 +464,7 @@ service cloud.firestore {
 
     // Subscription records are read by their owner; only Admin SDK/Admin can mutate them.
     match /subscriptions/{subscriptionId} {
-      allow get, list: if isAdmin() || (isMerchantAccount() && (
+      allow get, list: if isAdmin() || (isVerifiedMerchantAccount() && (
         subscriptionId == request.auth.uid ||
         ('merchantId' in existing() && existing().merchantId == request.auth.uid)
       ));
@@ -477,14 +485,14 @@ service cloud.firestore {
     // Merchants can never create, modify, or delete subscription history records.
     match /subscription_history/{historyId} {
       allow get, list: if isAdmin() || (
-        isMerchantAccount() &&
+        isVerifiedMerchantAccount() &&
         ('merchantId' in existing() && existing().merchantId == request.auth.uid)
       );
       allow create, update, delete: if isAdmin();
     }
 
     match /payments/{paymentId} {
-      allow get, list: if isAdmin() || (isMerchantAccount() && existing().merchantId == request.auth.uid);
+      allow get, list: if isAdmin() || (isVerifiedMerchantAccount() && existing().merchantId == request.auth.uid);
       allow create, update, delete: if isAdmin();
     }
 
@@ -510,7 +518,7 @@ service cloud.firestore {
     // Subscription requests are created/updated only by authenticated callable Cloud Functions.
     match /manual_subscription_requests/{requestId} {
       allow get, list: if isAdmin() || (
-        isMerchantAccount() &&
+        isVerifiedMerchantAccount() &&
         ('merchantId' in existing() && existing().merchantId == request.auth.uid)
       );
       allow create, update, delete: if false;
