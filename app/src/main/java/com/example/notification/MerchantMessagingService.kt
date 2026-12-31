@@ -46,32 +46,50 @@ class MerchantMessagingService : FirebaseMessagingService() {
     override fun onMessageReceived(message: RemoteMessage) {
         super.onMessageReceived(message)
         val data = message.data
-        val type = data["type"].orEmpty()
+        val type = data["type"].orEmpty().ifBlank { data["eventType"].orEmpty() }
+        val normalizedType = type.uppercase(java.util.Locale.ROOT)
+        val orderId = data["orderId"] ?: data["order_id"]
         val title = message.notification?.title
             ?: data["title"]
-            ?: when (type) {
-                "SUBSCRIPTION_ACTIVATED" -> "تم تفعيل اشتراكك"
-                "SUBSCRIPTION_PLAN_CHANGED" -> "تم تحديث باقتك"
-                "SUBSCRIPTION_SUSPENDED" -> "تم إيقاف الاشتراك"
-                "SUBSCRIPTION_REJECTED" -> "تم رفض طلب الاشتراك"
-                "SUBSCRIPTION_RESUBMISSION_REQUIRED" -> "مطلوب إعادة إرسال الإيصال"
-                "SUBSCRIPTION_EXPIRED" -> "انتهت صلاحية اشتراكك"
-                "SUBSCRIPTION_EXPIRING_SOON" -> "تنبيه قرب انتهاء الاشتراك"
-                else -> "البطل إكسبريس"
+            ?: when {
+                normalizedType.startsWith("SUBSCRIPTION_") -> when (normalizedType) {
+                    "SUBSCRIPTION_ACTIVATED" -> "تم تفعيل اشتراكك"
+                    "SUBSCRIPTION_PLAN_CHANGED" -> "تم تحديث باقتك"
+                    "SUBSCRIPTION_SUSPENDED" -> "تم إيقاف الاشتراك"
+                    "SUBSCRIPTION_REJECTED" -> "تم رفض طلب الاشتراك"
+                    "SUBSCRIPTION_RESUBMISSION_REQUIRED" -> "مطلوب إعادة إرسال الإيصال"
+                    "SUBSCRIPTION_EXPIRED" -> "انتهت صلاحية اشتراكك"
+                    "SUBSCRIPTION_RENEWED" -> "تم تجديد اشتراكك"
+                    "SUBSCRIPTION_REACTIVATED" -> "تمت إعادة تفعيل اشتراكك"
+                    "SUBSCRIPTION_CANCELLED" -> "تم إلغاء اشتراكك"
+                    "SUBSCRIPTION_EXPIRING_SOON" -> "تنبيه قرب انتهاء الاشتراك"
+                    else -> "تحديث على اشتراكك"
+                }
+                normalizedType.contains("RECEIPT") -> "تم استلام إيصال جديد"
+                normalizedType.contains("CAPTAIN") && normalizedType.contains("ACCEPT") -> "الكابتن قبل الطلب"
+                normalizedType.contains("CAPTAIN") -> "تحديث من الكابتن"
+                normalizedType.contains("ORDER") -> "تحديث على طلبك"
+                else -> "تنبيه جديد من البطل إكسبريس"
             }
         val body = message.notification?.body
             ?: data["body"]
-            ?: "تم تحديث حالة اشتراكك على السيرفر."
+            ?: data["message"]
+            ?: "افتح التطبيق لمتابعة آخر التحديثات."
 
-        NotificationHelper.showSubscriptionSyncNotification(
+        val dedupeValue = data["dedupeKey"] ?: data["eventId"] ?: data["notificationId"] ?: orderId ?: type
+        NotificationHelper.showRemoteEventNotification(
             context = applicationContext,
+            type = type,
             title = title,
             body = body,
-            notificationId = (type.ifBlank { "sub_push" }).hashCode()
+            notificationId = dedupeValue.hashCode(),
+            orderId = orderId,
+            inboxNotificationId = data["notificationId"],
+            imageUrl = message.notification?.imageUrl?.toString() ?: data["imageUrl"]
         )
 
-        if (type.startsWith("SUBSCRIPTION_")) {
-            _subscriptionRefreshSignals.tryEmit(type)
+        if (normalizedType.startsWith("SUBSCRIPTION_")) {
+            _subscriptionRefreshSignals.tryEmit(normalizedType)
         }
     }
 

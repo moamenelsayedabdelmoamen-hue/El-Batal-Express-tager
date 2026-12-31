@@ -3,6 +3,9 @@ package com.example.notification
 import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.graphics.BitmapFactory
+import android.app.PendingIntent
+import android.content.Intent
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
@@ -211,4 +214,104 @@ object NotificationHelper {
             Log.e("NotificationHelper", "Failed to show subscription notification: ${e.message}", e)
         }
     }
+
+    /**
+     * Displays a server-originated merchant event in the Android notification shade.
+     * Notification channels are user-controlled after creation; the app never overrides
+     * a user's sound, vibration, or importance preferences.
+     */
+    fun ensurePushChannels(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val channels = listOf(
+            NotificationChannel("merchant_orders_channel", "الطلبات والتوصيل", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "الطلبات الجديدة وتحديثات الكابتن وحالة التوصيل"
+                enableVibration(true)
+            },
+            NotificationChannel("subscription_sync_channel", "تحديثات اشتراك الباقة", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "تفعيل ورفض وتجديد وتنبيهات انتهاء الاشتراك"
+                enableVibration(true)
+            },
+            NotificationChannel("merchant_account_channel", "تنبيهات الحساب والإدارة", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "الإيصالات وتأكيد البيانات والتنبيهات الإدارية المهمة"
+                enableVibration(true)
+            }
+        )
+        manager.createNotificationChannels(channels)
+    }
+
+    fun showRemoteEventNotification(
+        context: Context,
+        type: String,
+        title: String,
+        body: String,
+        notificationId: Int,
+        orderId: String? = null,
+        inboxNotificationId: String? = null,
+        imageUrl: String? = null
+    ) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                Log.w("NotificationHelper", "Notification permission not granted; cannot show remote event")
+                return
+            }
+            ensurePushChannels(context)
+            val normalizedType = type.trim().uppercase(java.util.Locale.ROOT)
+            val channelId = when {
+                normalizedType.startsWith("SUBSCRIPTION_") -> "subscription_sync_channel"
+                normalizedType.contains("ORDER") || normalizedType.contains("CAPTAIN") ||
+                    normalizedType.contains("DELIVERY") || normalizedType.contains("COURIER") -> "merchant_orders_channel"
+                else -> "merchant_account_channel"
+            }
+            val openAppIntent = Intent(context, com.example.MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+                putExtra(
+                    com.example.MainActivity.EXTRA_START_DESTINATION,
+                    if (normalizedType == "ADMIN_NOTIFICATION") com.example.MainActivity.START_DESTINATION_INBOX
+                    else com.example.MainActivity.START_DESTINATION_DASHBOARD
+                )
+                if (!orderId.isNullOrBlank()) putExtra("notification_order_id", orderId)
+                if (!inboxNotificationId.isNullOrBlank()) putExtra("merchant_notification_id", inboxNotificationId)
+                putExtra("notification_type", type)
+            }
+            val pendingIntent = PendingIntent.getActivity(
+                context,
+                notificationId,
+                openAppIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            // FCM delivers the same image in the background notification payload.
+            // When the app is foregrounded, load the optional image for a BigPicture notification.
+            val imageBitmap = imageUrl?.takeIf { it.startsWith("https://") }?.let { url ->
+                runCatching {
+                    val connection = java.net.URL(url).openConnection().apply {
+                        connectTimeout = 4_000
+                        readTimeout = 4_000
+                    }
+                    connection.getInputStream().use { BitmapFactory.decodeStream(it) }
+                }.getOrNull()
+            }
+            val builder = NotificationCompat.Builder(context, channelId)
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentTitle(title.ifBlank { "البطل إكسبريس" })
+                .setContentText(body)
+                .setContentIntent(pendingIntent)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setDefaults(NotificationCompat.DEFAULT_ALL)
+                .setAutoCancel(true)
+            if (imageBitmap != null) {
+                builder.setStyle(NotificationCompat.BigPictureStyle().bigPicture(imageBitmap).setSummaryText(body))
+            } else {
+                builder.setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            }
+            val notification = builder.build()
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.notify(notificationId, notification)
+        } catch (e: Exception) {
+            Log.e("NotificationHelper", "Failed to show remote event notification: ${e.message}", e)
+        }
+    }
+
 }

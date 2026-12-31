@@ -1,10 +1,15 @@
 package com.example
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
@@ -22,11 +27,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.WifiOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -40,6 +47,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -52,6 +60,8 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import com.example.db.OrderViewModel
 import com.example.network.NetworkHelper
+import com.example.remoteconfig.MerchantRemoteConfig
+import com.example.remoteconfig.MerchantRemoteConfigSnapshot
 import com.example.notification.MerchantMessagingService
 import com.example.ui.subscription.MerchantPaymentsScreen
 import com.example.ui.subscription.VodafoneCashPaymentScreen
@@ -88,6 +98,9 @@ object SubscriptionRoute
 object PaymentsRoute
 
 @Serializable
+object MerchantInboxRoute
+
+@Serializable
 data class VodafoneCashPaymentRoute(val planId: String)
 
 @Serializable
@@ -114,6 +127,17 @@ class MainActivity : ComponentActivity() {
     const val EXTRA_START_DESTINATION = "extra_start_destination"
     const val START_DESTINATION_DASHBOARD = "restaurant_dashboard"
     const val START_DESTINATION_LOGIN = "login"
+    const val START_DESTINATION_INBOX = "merchant_inbox"
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    if (intent.getStringExtra(EXTRA_START_DESTINATION) == START_DESTINATION_INBOX) {
+      // Recreate the Compose navigation host so a notification tap can open the inbox
+      // even when the existing activity is already at the top of the task.
+      recreate()
+    }
   }
 
   private fun safeCurrentFirebaseUser(): com.google.firebase.auth.FirebaseUser? = try {
@@ -140,6 +164,26 @@ class MainActivity : ComponentActivity() {
     setContent {
       val isDarkMode by ThemeManager.isDarkModeState.collectAsStateWithLifecycle()
       ElBatalExpressTheme(darkTheme = isDarkMode, dynamicColor = false) {
+        val notificationPermissionLauncher = rememberLauncherForActivityResult(
+          contract = ActivityResultContracts.RequestPermission()
+        ) { granted ->
+          android.util.Log.i("MainActivity", "Notification permission granted: $granted")
+        }
+        LaunchedEffect(Unit) {
+          com.example.notification.NotificationHelper.ensurePushChannels(this@MainActivity)
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+          ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+          }
+        }
+        var remoteConfigSnapshot by remember { mutableStateOf(MerchantRemoteConfigSnapshot()) }
+        DisposableEffect(Unit) {
+          val registration = MerchantRemoteConfig.start(this@MainActivity) { snapshot ->
+            remoteConfigSnapshot = snapshot
+          }
+          onDispose { registration.remove() }
+        }
         val navController = rememberNavController()
         val orderViewModel: OrderViewModel = viewModel()
         val pushNotification by orderViewModel.pushNotificationState.collectAsStateWithLifecycle()
@@ -187,6 +231,7 @@ class MainActivity : ComponentActivity() {
           val liveUser = safeCurrentFirebaseUser() ?: currentUser
           val isVerifiedSession = liveUser != null && liveUser.isEmailVerified
           when {
+            isVerifiedSession && requestedStart == START_DESTINATION_INBOX -> MerchantInboxRoute
             isVerifiedSession -> RestaurantDashboardRoute
             requestedStart == START_DESTINATION_LOGIN -> LoginRoute
             else -> LoginRoute
@@ -278,6 +323,15 @@ class MainActivity : ComponentActivity() {
                   orderViewModel = orderViewModel
                 )
               }
+              composable<MerchantInboxRoute> {
+                if (safeCurrentFirebaseUser()?.isEmailVerified == true) {
+                  MerchantInboxScreen(onBack = { navController.popBackStack() })
+                } else {
+                  androidx.compose.runtime.LaunchedEffect(Unit) {
+                    navController.navigate(LoginRoute) { popUpTo(0) { inclusive = true } }
+                  }
+                }
+              }
               composable<PaymentsRoute> {
                 androidx.compose.runtime.LaunchedEffect(Unit) {
                   val authUser = safeCurrentFirebaseUser()
@@ -365,11 +419,22 @@ class MainActivity : ComponentActivity() {
                 }
                 if (safeCurrentFirebaseUser()?.isEmailVerified == true) {
                   RestaurantDashboardScreen(
-                    onRequestCaptain = { navController.navigate(OrderCourierRoute) },
+                    onRequestCaptain = {
+                      if (remoteConfigSnapshot.ordersEnabled) {
+                        navController.navigate(OrderCourierRoute)
+                      } else {
+                        android.widget.Toast.makeText(
+                          context,
+                          "استقبال الطلبات متوقف مؤقتًا.",
+                          android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                      }
+                    },
                     onViewAllOrders = { navController.navigate(OrderHistoryRoute) },
                     onRestaurantClick = { navController.navigate(RestaurantDetailsRoute) },
                     onPlansClick = { navController.navigate(SubscriptionRoute) },
                     onPaymentsClick = { navController.navigate(PaymentsRoute) },
+                    onInboxClick = { navController.navigate(MerchantInboxRoute) },
                     onCaptainDashboardClick = {
                       android.widget.Toast.makeText(context, "لوحة الكابتن مخصصة لتطبيق الكباتن فقط", android.widget.Toast.LENGTH_SHORT).show()
                     },
@@ -383,6 +448,7 @@ class MainActivity : ComponentActivity() {
                       }
                     },
                     onEditOrder = { id -> navController.navigate(EditOrderRoute(id)) },
+                    ordersEnabled = remoteConfigSnapshot.ordersEnabled,
                     orderViewModel = orderViewModel
                   )
                 }
@@ -415,7 +481,17 @@ class MainActivity : ComponentActivity() {
               }
               composable<HomeRoute> {
                 HomeScreen(
-                  onRequestCourier = { navController.navigate(OrderCourierRoute) },
+                  onRequestCourier = {
+                    if (remoteConfigSnapshot.ordersEnabled) {
+                      navController.navigate(OrderCourierRoute)
+                    } else {
+                      android.widget.Toast.makeText(
+                        context,
+                        "استقبال الطلبات متوقف مؤقتًا.",
+                        android.widget.Toast.LENGTH_SHORT
+                      ).show()
+                    }
+                  },
                   onViewOrdersHistory = { navController.navigate(OrderHistoryRoute) }
                 )
               }
@@ -429,12 +505,25 @@ class MainActivity : ComponentActivity() {
                   }
                 }
                 if (safeCurrentFirebaseUser()?.isEmailVerified == true) {
-                  OrderCourierScreen(
-                    onBack = { navController.popBackStack() },
-                    onOrderSubmitted = { navController.navigate(OrderHistoryRoute) },
-                    onSubscribeClick = { navController.navigate(SubscriptionRoute) },
-                    orderViewModel = orderViewModel
-                  )
+                  if (remoteConfigSnapshot.ordersEnabled) {
+                    OrderCourierScreen(
+                      onBack = { navController.popBackStack() },
+                      onOrderSubmitted = { navController.navigate(OrderHistoryRoute) },
+                      onSubscribeClick = { navController.navigate(SubscriptionRoute) },
+                      orderViewModel = orderViewModel
+                    )
+                  } else {
+                    AlertDialog(
+                      onDismissRequest = { navController.popBackStack() },
+                      title = { Text("استقبال الطلبات متوقف") },
+                      text = { Text("لا يمكن إرسال طلب جديد حاليًا. يرجى المحاولة لاحقًا.") },
+                      confirmButton = {
+                        TextButton(onClick = { navController.popBackStack() }) {
+                          Text("حسنًا")
+                        }
+                      }
+                    )
+                  }
                 }
               }
               composable<OrderHistoryRoute> {
@@ -449,7 +538,17 @@ class MainActivity : ComponentActivity() {
                 if (safeCurrentFirebaseUser()?.isEmailVerified == true) {
                   OrderHistoryScreen(
                     onBack = { navController.popBackStack() },
-                    onRequestNewOrder = { navController.navigate(OrderCourierRoute) },
+                    onRequestNewOrder = {
+                      if (remoteConfigSnapshot.ordersEnabled) {
+                        navController.navigate(OrderCourierRoute)
+                      } else {
+                        android.widget.Toast.makeText(
+                          context,
+                          "استقبال الطلبات متوقف مؤقتًا.",
+                          android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                      }
+                    },
                     onEditOrder = { id -> navController.navigate(EditOrderRoute(id)) },
                     orderViewModel = orderViewModel
                   )
@@ -521,6 +620,58 @@ class MainActivity : ComponentActivity() {
             notification = pushNotification,
             onDismiss = { orderViewModel.dismissPushNotification() }
           )
+
+          if (remoteConfigSnapshot.maintenanceMode || !remoteConfigSnapshot.merchantAppEnabled) {
+            AlertDialog(
+              onDismissRequest = {},
+              title = {
+                Text(
+                  if (remoteConfigSnapshot.maintenanceMode) "التطبيق تحت الصيانة"
+                  else "التطبيق غير متاح حاليًا"
+                )
+              },
+              text = {
+                Text(
+                  if (!remoteConfigSnapshot.merchantAppEnabled && !remoteConfigSnapshot.maintenanceMode)
+                    "تم إيقاف تطبيق التاجر مؤقتًا من الإدارة. يرجى المحاولة لاحقًا."
+                  else remoteConfigSnapshot.maintenanceMessage
+                )
+              },
+              confirmButton = {}
+            )
+          } else if (remoteConfigSnapshot.updateRequired) {
+            AlertDialog(
+              onDismissRequest = {},
+              title = { Text("يتوفر تحديث إلزامي") },
+              text = {
+                Text(
+                  "يرجى تحديث تطبيق البطل إكسبريس إلى الإصدار " +
+                    remoteConfigSnapshot.minimumAppVersion +
+                    " لمتابعة الاستخدام."
+                )
+              },
+              confirmButton = {
+                TextButton(
+                  onClick = {
+                    val updateUrl = remoteConfigSnapshot.appUpdateUrl.ifBlank {
+                      "https://play.google.com/store/apps/details?id=$packageName"
+                    }
+                    runCatching {
+                      startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(updateUrl)))
+                    }.onFailure {
+                      android.widget.Toast.makeText(
+                        this@MainActivity,
+                        "تعذر فتح رابط التحديث. يرجى تحديث التطبيق من Google Play.",
+                        android.widget.Toast.LENGTH_LONG
+                      ).show()
+                    }
+                  }
+                ) {
+                  Text("تحديث الآن")
+                }
+              }
+            )
+          }
         }
       }
     }
