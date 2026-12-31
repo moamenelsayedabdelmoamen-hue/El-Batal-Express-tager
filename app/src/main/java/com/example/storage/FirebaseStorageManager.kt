@@ -644,7 +644,13 @@ object FirebaseStorageManager {
                 }
             }
         } finally {
+            // Always release callers waiting on this shared resolution. If the
+            // resolving coroutine is cancelled, leaving the Deferred incomplete
+            // would strand concurrent image requests indefinitely.
             inFlightStorageResolutions.remove(cacheKey, deferred)
+            if (!deferred.isCompleted) {
+                deferred.complete("")
+            }
         }
 
         deferred.complete(resolvedUrl)
