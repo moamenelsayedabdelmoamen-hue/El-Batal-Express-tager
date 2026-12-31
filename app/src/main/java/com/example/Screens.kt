@@ -5331,6 +5331,12 @@ fun OrderManagementSection(
 
     var selectedDateString by remember { mutableStateOf("") }
     var showDatePickerDialog by remember { mutableStateOf(false) }
+    // Keep history rendering bounded so large archives do not compose every card at once.
+    // Older orders remain reachable through the explicit load-more action below.
+    var visibleOrdersLimit by remember { mutableIntStateOf(20) }
+    LaunchedEffect(activeTab, activeFilter, selectedDateString, showTabs) {
+        visibleOrdersLimit = 20
+    }
 
     val todayDateString = remember {
         val sdf = SimpleDateFormat("dd MMMM yyyy", Locale("ar"))
@@ -5760,7 +5766,7 @@ fun OrderManagementSection(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                finalFilteredOrders.forEach { order ->
+                finalFilteredOrders.take(visibleOrdersLimit).forEach { order ->
                     OrganizedOrderCard(
                         order = order,
                         onAdvanceStatus = {
@@ -5775,6 +5781,23 @@ fun OrderManagementSection(
                         },
                         orderViewModel = orderViewModel
                     )
+                }
+                if (finalFilteredOrders.size > visibleOrdersLimit) {
+                    OutlinedButton(
+                        onClick = {
+                            visibleOrdersLimit = (visibleOrdersLimit + 20)
+                                .coerceAtMost(finalFilteredOrders.size)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text(
+                            text = "عرض المزيد (${finalFilteredOrders.size - visibleOrdersLimit} طلب)",
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
             }
         }
