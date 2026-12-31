@@ -576,7 +576,7 @@ object MerchantAuthManager {
         if (cleanInputEmail.isEmpty()) {
             return MerchantSignInResult.Error("يرجى إدخال البريد الإلكتروني")
         }
-        val cleanInputPassword = rawPassword.trim()
+        val cleanInputPassword = rawPassword
         if (cleanInputPassword.isEmpty()) {
             return MerchantSignInResult.Error("يرجى إدخال كلمة المرور")
         }
