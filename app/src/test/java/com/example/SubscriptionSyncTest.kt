@@ -925,4 +925,19 @@ class SubscriptionSyncTest {
         assertFalse(com.example.notification.MerchantMessagingService.isHardRegistrationFailure(transient))
     }
 
+    @Test
+    fun `fcm_hard_registration_failure_blocks_auto_init_until_cooldown_expires`() {
+        val t0 = 1_760_000_000_000L
+        val oneHourMs = 60L * 60L * 1000L
+        com.example.notification.MerchantMessagingService.resetSyncStateForTests()
+        try {
+            assertTrue(com.example.notification.MerchantMessagingService.shouldEnableAutoInitForSession(t0))
+            com.example.notification.MerchantMessagingService.markHardRegistrationFailureForTests(t0)
+            assertFalse(com.example.notification.MerchantMessagingService.shouldEnableAutoInitForSession(t0 + oneHourMs))
+            assertTrue(com.example.notification.MerchantMessagingService.shouldEnableAutoInitForSession(t0 + 13L * oneHourMs))
+        } finally {
+            com.example.notification.MerchantMessagingService.resetSyncStateForTests()
+        }
+    }
+
 }

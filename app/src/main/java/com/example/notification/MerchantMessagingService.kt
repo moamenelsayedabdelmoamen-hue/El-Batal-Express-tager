@@ -45,7 +45,7 @@ class MerchantMessagingService : FirebaseMessagingService() {
         }
         Log.d(TAG, "FCM token refreshed")
         if (token.isNotBlank()) {
-            fcmRegistrationHardFailed = false
+            clearHardRegistrationFailure()
             lastKnownToken = token
         }
         serviceScope.launch {
@@ -105,13 +105,23 @@ class MerchantMessagingService : FirebaseMessagingService() {
 
     companion object {
         private const val TAG = "MerchantMessaging"
+        private const val PREFS_NAME = "merchant_fcm_state"
+        private const val KEY_HARD_FAILURE_UNTIL_MS = "hard_failure_cooldown_until_ms"
+        private const val HARD_FAILURE_COOLDOWN_MS = 12L * 60L * 60L * 1000L // 12 hours
+
         private val _subscriptionRefreshSignals = MutableSharedFlow<String>(extraBufferCapacity = 16)
         val subscriptionRefreshSignals: SharedFlow<String> = _subscriptionRefreshSignals.asSharedFlow()
 
         private val tokenSyncMutex = kotlinx.coroutines.sync.Mutex()
 
         @Volatile
+        private var appContext: android.content.Context? = null
+
+        @Volatile
         private var fcmRegistrationHardFailed: Boolean = false
+
+        @Volatile
+        private var fcmHardFailureCooldownUntilMs: Long = 0L
 
         @Volatile
         private var isTokenDetachmentInProgress: Boolean = false
@@ -124,6 +134,69 @@ class MerchantMessagingService : FirebaseMessagingService() {
 
         @Volatile
         private var lastKnownToken: String? = null
+
+        /**
+         * Restores any persisted hard-failure cooldown (e.g. after TOO_MANY_REGISTRATIONS)
+         * so cold restarts do not repeatedly re-enable Play Services FCM retries.
+         */
+        fun initializeCooldownStore(context: android.content.Context) {
+            val safeCtx = context.applicationContext ?: context
+            appContext = safeCtx
+            val storedUntil = runCatching {
+                safeCtx.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
+                    .getLong(KEY_HARD_FAILURE_UNTIL_MS, 0L)
+            }.getOrDefault(0L)
+            val now = System.currentTimeMillis()
+            if (storedUntil > now) {
+                fcmHardFailureCooldownUntilMs = storedUntil
+                fcmRegistrationHardFailed = true
+                runCatching { Firebase.messaging.isAutoInitEnabled = false }
+            } else if (storedUntil != 0L) {
+                clearHardRegistrationFailure()
+            }
+        }
+
+        internal fun isRegistrationHardFailedActive(nowMs: Long = System.currentTimeMillis()): Boolean {
+            if (!fcmRegistrationHardFailed) return false
+            val until = fcmHardFailureCooldownUntilMs
+            if (until > 0L && nowMs >= until) {
+                clearHardRegistrationFailure()
+                return false
+            }
+            return true
+        }
+
+        private fun markHardRegistrationFailure(nowMs: Long = System.currentTimeMillis()) {
+            val until = nowMs + HARD_FAILURE_COOLDOWN_MS
+            fcmRegistrationHardFailed = true
+            fcmHardFailureCooldownUntilMs = until
+            runCatching { Firebase.messaging.isAutoInitEnabled = false }
+            runCatching {
+                appContext?.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
+                    ?.edit()
+                    ?.putLong(KEY_HARD_FAILURE_UNTIL_MS, until)
+                    ?.apply()
+            }
+        }
+
+        private fun clearHardRegistrationFailure() {
+            fcmRegistrationHardFailed = false
+            fcmHardFailureCooldownUntilMs = 0L
+            runCatching {
+                appContext?.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
+                    ?.edit()
+                    ?.remove(KEY_HARD_FAILURE_UNTIL_MS)
+                    ?.apply()
+            }
+        }
+
+        internal fun shouldEnableAutoInitForSession(nowMs: Long = System.currentTimeMillis()): Boolean {
+            return !isRegistrationHardFailedActive(nowMs)
+        }
+
+        internal fun markHardRegistrationFailureForTests(nowMs: Long = System.currentTimeMillis()) {
+            markHardRegistrationFailure(nowMs)
+        }
 
         internal fun isHardRegistrationFailure(throwable: Throwable?): Boolean {
             var current = throwable
@@ -143,15 +216,17 @@ class MerchantMessagingService : FirebaseMessagingService() {
 
         internal fun resetSyncStateForTests() {
             fcmRegistrationHardFailed = false
+            fcmHardFailureCooldownUntilMs = 0L
             lastSyncedUid = null
             lastKnownToken = null
             lastDetachedMerchantUid = null
             isTokenDetachmentInProgress = false
+            appContext = null
         }
 
         /**
          * Called only after a fresh, verified merchant session has been established.
-         * This explicitly re-enables FCM for the account that just signed in.
+         * Re-enables FCM only when the device is not in a hard registration failure cooldown.
          */
         fun onMerchantSessionStarted(uid: String) {
             val cleanUid = uid.trim()
@@ -159,17 +234,21 @@ class MerchantMessagingService : FirebaseMessagingService() {
             if (cleanUid.isBlank() || user.uid != cleanUid || !user.isEmailVerified) return
             lastDetachedMerchantUid = null
             lastSyncedUid = null
+            if (!shouldEnableAutoInitForSession()) {
+                runCatching { Firebase.messaging.isAutoInitEnabled = false }
+                return
+            }
             runCatching { Firebase.messaging.isAutoInitEnabled = true }
         }
 
         suspend fun syncCurrentFcmTokenForMerchant(uid: String) {
             val cleanUid = uid.trim()
-            if (cleanUid.isBlank() || fcmRegistrationHardFailed) return
+            if (cleanUid.isBlank() || isRegistrationHardFailedActive()) return
 
             tokenSyncMutex.lock()
             try {
                 if (
-                    fcmRegistrationHardFailed ||
+                    isRegistrationHardFailedActive() ||
                     isTokenDetachmentInProgress ||
                     lastDetachedMerchantUid == cleanUid
                 ) return
@@ -186,11 +265,10 @@ class MerchantMessagingService : FirebaseMessagingService() {
                     Firebase.messaging.token.await()
                 } catch (e: Exception) {
                     if (isHardRegistrationFailure(e)) {
-                        fcmRegistrationHardFailed = true
-                        runCatching { Firebase.messaging.isAutoInitEnabled = false }
+                        markHardRegistrationFailure()
                         Log.w(
                             TAG,
-                            "FCM registration hit hard device limit (TOO_MANY_REGISTRATIONS); disabling retries for this session. Firestore real-time sync remains active."
+                            "FCM registration hit hard device limit (TOO_MANY_REGISTRATIONS); disabling retries for 12h cooldown. Firestore real-time sync remains active."
                         )
                     } else {
                         Log.w(TAG, "Failed to sync current FCM token: ${e.message}")
@@ -223,14 +301,14 @@ class MerchantMessagingService : FirebaseMessagingService() {
                 val cachedToken = lastKnownToken
                 lastDetachedMerchantUid = cleanUid
                 lastSyncedUid = null
-                if (fcmRegistrationHardFailed && cachedToken.isNullOrBlank()) {
+                if (isRegistrationHardFailedActive() && cachedToken.isNullOrBlank()) {
                     return
                 }
                 isTokenDetachmentInProgress = true
                 var resolvedToken = cachedToken
                 try {
                 kotlinx.coroutines.withTimeout(5_000L) {
-                    if (resolvedToken.isNullOrBlank() && !fcmRegistrationHardFailed) {
+                    if (resolvedToken.isNullOrBlank() && !isRegistrationHardFailedActive()) {
                         resolvedToken = Firebase.messaging.token.await()
                     }
                     if (!resolvedToken.isNullOrBlank()) {
@@ -251,21 +329,19 @@ class MerchantMessagingService : FirebaseMessagingService() {
                 Log.w(TAG, "Timed out detaching merchant FCM token; continuing sign-out.")
             } catch (e: Exception) {
                 if (isHardRegistrationFailure(e)) {
-                    fcmRegistrationHardFailed = true
-                    runCatching { Firebase.messaging.isAutoInitEnabled = false }
+                    markHardRegistrationFailure()
                 }
                 Log.w(TAG, "Failed to detach merchant FCM token: ${e.message}")
             } finally {
                 lastKnownToken = null
                 // Do not auto-register a replacement token for the outgoing merchant between cleanup and Auth sign-out.
                 runCatching { Firebase.messaging.isAutoInitEnabled = false }
-                if (!fcmRegistrationHardFailed && !resolvedToken.isNullOrBlank()) {
+                if (!isRegistrationHardFailedActive() && !resolvedToken.isNullOrBlank()) {
                     try {
                         kotlinx.coroutines.withTimeout(3_000L) { Firebase.messaging.deleteToken().await() }
                     } catch (e: Exception) {
                         if (isHardRegistrationFailure(e)) {
-                            fcmRegistrationHardFailed = true
-                            runCatching { Firebase.messaging.isAutoInitEnabled = false }
+                            markHardRegistrationFailure()
                         }
                         Log.w(TAG, "Failed to delete local FCM token: ${e.message}")
                     }

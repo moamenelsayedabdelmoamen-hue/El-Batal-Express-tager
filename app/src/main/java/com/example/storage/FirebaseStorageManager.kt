@@ -81,10 +81,71 @@ object FirebaseStorageManager {
     // In-memory audit log of migration records per merchant, enabling inspection and retry of failed items
     private val migrationAuditLog = ConcurrentHashMap<String, ImageMigrationRecord>()
     private val resolvedStorageUrlCache = ConcurrentHashMap<String, String>()
+    private data class FailedStorageResolution(val diagCode: String, val expiresAtMs: Long)
+    private val failedStorageResolutionCache = ConcurrentHashMap<String, FailedStorageResolution>()
     private val storageUrlCacheLock = Any()
     private val storageUrlCacheEpoch = AtomicLong(0L)
 
     private const val MAX_RESOLVED_STORAGE_URL_CACHE_ENTRIES = 256
+    private const val MAX_FAILED_STORAGE_CACHE_ENTRIES = 256
+    private const val NEGATIVE_CACHE_TTL_DENIED_MS = 120_000L
+    private const val NEGATIVE_CACHE_TTL_NOT_FOUND_MS = 60_000L
+
+    private fun isTerminalDeniedDiag(diagCode: String): Boolean {
+        if (diagCode.isBlank()) return false
+        return diagCode.contains("STORAGE_403_DENIED") ||
+            diagCode.contains("STORAGE_401_UNAUTH") ||
+            diagCode.contains("FUNC_PERMISSION_DENIED") ||
+            diagCode.contains("FUNC_UNAUTHENTICATED")
+    }
+
+    private fun isTerminalNotFoundDiag(diagCode: String): Boolean {
+        if (diagCode.isBlank()) return false
+        return diagCode.contains("STORAGE_404_NOT_FOUND") ||
+            diagCode.contains("STORAGE_BUCKET_404") ||
+            diagCode.contains("FUNC_NOT_FOUND")
+    }
+
+    private fun cacheFailedStorageResolution(
+        key: String,
+        diagCode: String,
+        expectedEpoch: Long = storageUrlCacheEpoch.get(),
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        if (key.isBlank() || diagCode.isBlank()) return
+        val ttlMs = when {
+            isTerminalDeniedDiag(diagCode) -> NEGATIVE_CACHE_TTL_DENIED_MS
+            isTerminalNotFoundDiag(diagCode) -> NEGATIVE_CACHE_TTL_NOT_FOUND_MS
+            else -> return // Never negative-cache transient errors or timeouts
+        }
+        synchronized(storageUrlCacheLock) {
+            if (storageUrlCacheEpoch.get() != expectedEpoch) return
+            if (!failedStorageResolutionCache.containsKey(key) &&
+                failedStorageResolutionCache.size >= MAX_FAILED_STORAGE_CACHE_ENTRIES
+            ) {
+                val iterator = failedStorageResolutionCache.keys.iterator()
+                var remaining = (failedStorageResolutionCache.size - MAX_FAILED_STORAGE_CACHE_ENTRIES + 1)
+                    .coerceAtLeast(1)
+                while (iterator.hasNext() && remaining > 0) {
+                    failedStorageResolutionCache.remove(iterator.next())
+                    remaining--
+                }
+            }
+            failedStorageResolutionCache[key] = FailedStorageResolution(diagCode, nowMs + ttlMs)
+        }
+    }
+
+    private fun getActiveNegativeCacheDiag(
+        key: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): String? {
+        val entry = failedStorageResolutionCache[key] ?: return null
+        if (nowMs >= entry.expiresAtMs) {
+            failedStorageResolutionCache.remove(key, entry)
+            return null
+        }
+        return entry.diagCode
+    }
 
     /**
      * Cache by the full caller scope. Order-scoped signed URLs must never be stored
@@ -243,8 +304,11 @@ object FirebaseStorageManager {
                 } catch (e: Throwable) {
                     lastError = e
                     val code = (e as? com.google.firebase.storage.StorageException)?.errorCode
-                    // Only stop immediately on auth failure; on NOT_FOUND or other errors try alternate bucket
-                    if (code == com.google.firebase.storage.StorageException.ERROR_NOT_AUTHENTICATED) {
+                    // Stop immediately on auth or permission failure; probing an alternate bucket
+                    // (e.g., legacy .appspot.com) triggers a spurious 404 Object does not exist.
+                    if (code == com.google.firebase.storage.StorageException.ERROR_NOT_AUTHENTICATED ||
+                        code == com.google.firebase.storage.StorageException.ERROR_NOT_AUTHORIZED
+                    ) {
                         throw e
                     }
                 }
@@ -281,6 +345,7 @@ object FirebaseStorageManager {
         synchronized(storageUrlCacheLock) {
             storageUrlCacheEpoch.incrementAndGet()
             resolvedStorageUrlCache.clear()
+            failedStorageResolutionCache.clear()
         }
         inFlightStorageResolutions.clear()
         lastResolutionDiagnostics.clear()
@@ -618,8 +683,15 @@ object FirebaseStorageManager {
                 if (isValidDisplayableCaptainPhoto(cached)) return@withContext cached
                 resolvedStorageUrlCache.remove(cacheKey)
             }
+            val negativeDiag = getActiveNegativeCacheDiag(cacheKey)
+            if (negativeDiag != null) {
+                lastResolutionDiagnostics[cacheKey] = negativeDiag
+                lastResolutionDiagnostics[normalizedPath] = negativeDiag
+                return@withContext ""
+            }
         } else {
             resolvedStorageUrlCache.remove(cacheKey)
+            failedStorageResolutionCache.remove(cacheKey)
         }
 
         val existingInFlight = if (!bypassCache) inFlightStorageResolutions[cacheKey] else null
@@ -653,7 +725,9 @@ object FirebaseStorageManager {
             }
 
             if (sdkUrl.isNotEmpty()) {
+                failedStorageResolutionCache.remove(cacheKey)
                 cacheResolvedStorageUrl(cacheKey, sdkUrl, resolutionEpoch)
+                lastResolutionDiagnostics.remove(cacheKey)
                 lastResolutionDiagnostics.remove(normalizedPath)
                 sdkUrl
             } else {
@@ -663,12 +737,16 @@ object FirebaseStorageManager {
                         orderId = cleanOrderId.ifBlank { null }
                     )
                     if (isValidDisplayableCaptainPhoto(signedUrl)) {
+                        failedStorageResolutionCache.remove(cacheKey)
                         cacheResolvedStorageUrl(cacheKey, signedUrl, resolutionEpoch)
+                        lastResolutionDiagnostics.remove(cacheKey)
                         lastResolutionDiagnostics.remove(normalizedPath)
                         signedUrl
                     } else {
                         val diag = listOf(sdkDiagCode, "CALLABLE_EMPTY").filter { it.isNotEmpty() }.joinToString("+")
+                        lastResolutionDiagnostics[cacheKey] = diag
                         lastResolutionDiagnostics[normalizedPath] = diag
+                        cacheFailedStorageResolution(cacheKey, diag, resolutionEpoch)
                         safeLogW("Authorized callable returned empty/invalid URL [$diag] for '$logPath'")
                         ""
                     }
@@ -677,7 +755,9 @@ object FirebaseStorageManager {
                 } catch (callableError: Exception) {
                     val callDiagCode = classifyStorageException(callableError)
                     val combined = listOf(sdkDiagCode, callDiagCode).filter { it.isNotEmpty() }.joinToString("+")
+                    lastResolutionDiagnostics[cacheKey] = combined
                     lastResolutionDiagnostics[normalizedPath] = combined
+                    cacheFailedStorageResolution(cacheKey, combined, resolutionEpoch)
                     safeLogE("Authorized image resolution failed [$combined] for '$logPath'")
                     ""
                 }
@@ -719,6 +799,13 @@ object FirebaseStorageManager {
         if (primary.isNotEmpty() || storageUrlResolverDelegateForTest != null) {
             return@withContext primary
         }
+        val cleanOrderId = orderId?.trim().orEmpty()
+        val primaryKey = if (cleanOrderId.isNotEmpty()) "$canonicalProfilePath|$cleanOrderId" else canonicalProfilePath
+        val primaryDiag = lastResolutionDiagnostics[primaryKey] ?: lastResolutionDiagnostics[canonicalProfilePath].orEmpty()
+        // Never probe alternative extensions when the canonical path was denied by security rules.
+        if (isTerminalDeniedDiag(primaryDiag)) {
+            return@withContext ""
+        }
         val fallbackPaths = listOf(
             "captains/$cleanId/profile/profile.jpeg",
             "captains/$cleanId/profile/profile.png",
@@ -749,6 +836,11 @@ object FirebaseStorageManager {
             return@withContext Pair("", "")
         }
         val folderPath = "orders/$cleanOrderId/receipts"
+        val folderCacheKey = "$folderPath|$cleanOrderId"
+        if (getActiveNegativeCacheDiag(folderCacheKey) != null) {
+            return@withContext Pair("", "")
+        }
+        val resolutionEpoch = storageUrlCacheEpoch.get()
         for (storageInstance in candidateStorageBuckets()) {
             try {
                 val listResult = kotlinx.coroutines.withTimeout(10_000L) {
@@ -758,15 +850,24 @@ object FirebaseStorageManager {
                 val itemPath = item.path.removePrefix("/")
                 val resolvedUrl = tryResolveFromStorageRef(item)
                 if (isValidDisplayableCaptainPhoto(resolvedUrl)) {
-                    cacheResolvedStorageUrl("$itemPath|$cleanOrderId", resolvedUrl)
+                    failedStorageResolutionCache.remove(folderCacheKey)
+                    cacheResolvedStorageUrl("$itemPath|$cleanOrderId", resolvedUrl, resolutionEpoch)
                     return@withContext Pair(resolvedUrl, itemPath)
                 }
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 throw ce
             } catch (e: Throwable) {
                 val code = classifyStorageException(e)
+                lastResolutionDiagnostics[folderCacheKey] = code
                 lastResolutionDiagnostics[folderPath] = code
+                cacheFailedStorageResolution(folderCacheKey, code, resolutionEpoch)
                 safeLogW("Receipt folder discovery failed [$code] for '$folderPath'")
+                val errCode = (e as? com.google.firebase.storage.StorageException)?.errorCode
+                if (errCode == com.google.firebase.storage.StorageException.ERROR_NOT_AUTHENTICATED ||
+                    errCode == com.google.firebase.storage.StorageException.ERROR_NOT_AUTHORIZED
+                ) {
+                    break
+                }
             }
         }
         Pair("", "")

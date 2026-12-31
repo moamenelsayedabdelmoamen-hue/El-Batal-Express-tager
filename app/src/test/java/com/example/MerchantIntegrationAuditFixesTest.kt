@@ -730,4 +730,82 @@ class MerchantIntegrationAuditFixesTest {
         assertEquals(6, SubscriptionSyncResolver.extractCaptainsFromPlanText("باقة 6 كابتن"))
         assertEquals(12, SubscriptionSyncResolver.extractCaptainsFromPlanText("pkg_12_captains"))
     }
+
+    // Test 15: Terminal StorageException 403/404 failures are negative-cached to stop retry spam,
+    // transient errors are not cached, and explicit bypassCache=true retries cleanly.
+    @Test
+    fun test15_negativeCacheSuppressesRepeatedStorage403And404ButAllowsRetry() = runBlocking {
+        com.example.storage.FirebaseStorageManager.clearResolvedStorageUrlCacheForTest()
+        val previousDelegate = com.example.storage.FirebaseStorageManager.storageUrlResolverDelegateForTest
+        try {
+            val deniedPath = "captains/cap_denied/profile/profile.jpg"
+            val missingPath = "orders/ord_missing/receipts/none.jpg"
+            val transientPath = "orders/ord_transient/receipts/temp.jpg"
+            val recoveredUrl =
+                "https://firebasestorage.googleapis.com/v0/b/el-batal-express-956ae.firebasestorage.app/o/captains%2Fcap_denied%2Fprofile%2Fprofile.jpg?alt=media&token=now-allowed"
+
+            val sdkCalls = java.util.concurrent.atomic.AtomicInteger(0)
+            val callableCalls = java.util.concurrent.atomic.AtomicInteger(0)
+            var allowDeniedOnRetry = false
+
+            val permissionDeniedEx = com.google.firebase.storage.StorageException.fromExceptionAndHttpCode(
+                java.io.IOException("Permission denied."),
+                403
+            )!!
+            val notFoundEx = com.google.firebase.storage.StorageException.fromExceptionAndHttpCode(
+                java.io.IOException("Object does not exist."),
+                404
+            )!!
+
+            com.example.storage.FirebaseStorageManager.storageUrlResolverDelegateForTest =
+                object : com.example.storage.FirebaseStorageManager.StorageUrlResolverDelegate {
+                    override suspend fun getSdkDownloadUrl(storagePath: String): String {
+                        sdkCalls.incrementAndGet()
+                        return when (storagePath) {
+                            deniedPath -> if (allowDeniedOnRetry) recoveredUrl else throw permissionDeniedEx
+                            missingPath -> throw notFoundEx
+                            transientPath -> throw RuntimeException("Transient socket timeout")
+                            else -> ""
+                        }
+                    }
+
+                    override suspend fun getAuthorizedCallableUrl(storagePath: String, orderId: String?): String {
+                        callableCalls.incrementAndGet()
+                        return ""
+                    }
+                }
+
+            assertEquals("", com.example.storage.FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(deniedPath, orderId = "ord_d1"))
+            assertEquals(1, sdkCalls.get())
+            assertEquals(1, callableCalls.get())
+
+            // Second lookup hits negative cache (0 extra SDK/callable requests).
+            assertEquals("", com.example.storage.FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(deniedPath, orderId = "ord_d1"))
+            assertEquals(1, sdkCalls.get())
+            assertEquals(1, callableCalls.get())
+
+            // Missing 404 is also negative-cached.
+            assertEquals("", com.example.storage.FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(missingPath, orderId = "ord_m1"))
+            assertEquals(2, sdkCalls.get())
+            assertEquals("", com.example.storage.FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(missingPath, orderId = "ord_m1"))
+            assertEquals(2, sdkCalls.get())
+
+            // Transient network error is NOT negative-cached.
+            assertEquals("", com.example.storage.FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(transientPath, orderId = "ord_t1"))
+            assertEquals(3, sdkCalls.get())
+            assertEquals("", com.example.storage.FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(transientPath, orderId = "ord_t1"))
+            assertEquals(4, sdkCalls.get())
+
+            // Explicit retry bypasses negative cache and succeeds once permitted.
+            allowDeniedOnRetry = true
+            assertEquals(
+                recoveredUrl,
+                com.example.storage.FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(deniedPath, orderId = "ord_d1", bypassCache = true)
+            )
+            assertEquals(5, sdkCalls.get())
+        } finally {
+            com.example.storage.FirebaseStorageManager.storageUrlResolverDelegateForTest = previousDelegate
+            com.example.storage.FirebaseStorageManager.clearResolvedStorageUrlCacheForTest()
+        }
+    }
 }

@@ -38,6 +38,7 @@ class MerchantApplication : Application() {
         }
 
         isAppCheckInstalled = MerchantAppCheckInstaller.install(firebaseApp)
+        com.example.notification.MerchantMessagingService.initializeCooldownStore(this)
     }
 }
 
