@@ -83,7 +83,8 @@ class MerchantMessagingService : FirebaseMessagingService() {
             title = title,
             body = body,
             notificationId = dedupeValue.hashCode(),
-            orderId = orderId
+            orderId = orderId,
+            inboxNotificationId = data["notificationId"]
         )
 
         if (normalizedType.startsWith("SUBSCRIPTION_")) {
