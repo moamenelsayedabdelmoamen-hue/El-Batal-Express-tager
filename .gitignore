@@ -20,3 +20,7 @@ debug.keystore
 /.build-outputs
 *.apk
 *.aab
+
+# Local signing material and generated keystores
+*.jks
+*.keystore
