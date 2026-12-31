@@ -377,6 +377,49 @@ class OrderImagesAuditVerificationTest {
         assertFalse(sanitizedSignedUrl.contains("X-Goog-Signature"))
     }
 
+    // Scenario 9: a URL authorized for one order must never be reused for another order sharing the same Storage path.
+    @Test
+    fun scenario9_orderScopedStorageUrlsNeverCrossReuseAcrossOrders() = runTest {
+        val sharedCaptainPath = "captains/cap_shared/profile/profile.jpg"
+        val orderAUrl =
+            "https://firebasestorage.googleapis.com/v0/b/el-batal-express-956ae.appspot.com/o/captains%2Fcap_shared%2Fprofile%2Fprofile.jpg?alt=media&token=order-a-token"
+        val orderBUrl =
+            "https://firebasestorage.googleapis.com/v0/b/el-batal-express-956ae.appspot.com/o/captains%2Fcap_shared%2Fprofile%2Fprofile.jpg?alt=media&token=order-b-token"
+        val callableRequests = mutableListOf<String?>()
+
+        FirebaseStorageManager.storageUrlResolverDelegateForTest = object : FirebaseStorageManager.StorageUrlResolverDelegate {
+            override suspend fun getSdkDownloadUrl(storagePath: String): String = ""
+
+            override suspend fun getAuthorizedCallableUrl(storagePath: String, orderId: String?): String {
+                assertEquals(sharedCaptainPath, storagePath)
+                callableRequests.add(orderId)
+                return when (orderId) {
+                    "ord_scope_a" -> orderAUrl
+                    "ord_scope_b" -> orderBUrl
+                    else -> ""
+                }
+            }
+        }
+
+        val firstOrderUrl = FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(
+            sharedCaptainPath,
+            orderId = "ord_scope_a"
+        )
+        val secondOrderUrl = FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(
+            sharedCaptainPath,
+            orderId = "ord_scope_b"
+        )
+        val cachedFirstOrderUrl = FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(
+            sharedCaptainPath,
+            orderId = "ord_scope_a"
+        )
+
+        assertEquals(orderAUrl, firstOrderUrl)
+        assertEquals(orderBUrl, secondOrderUrl)
+        assertEquals(orderAUrl, cachedFirstOrderUrl)
+        assertEquals(listOf("ord_scope_a", "ord_scope_b"), callableRequests)
+    }
+
     private fun readWorkspaceFile(relativePath: String): String {
         val candidates = listOf(
             File(relativePath),
