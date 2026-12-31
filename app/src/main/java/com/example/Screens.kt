@@ -2740,7 +2740,7 @@ fun SideMenuContent(
                         maxLines = 2
                     )
                     Icon(
-                        imageVector = Icons.Default.ChevronLeft,
+                        imageVector = Icons.Default.ArrowBack,
                         contentDescription = null,
                         tint = Primary
                     )
@@ -2868,7 +2868,7 @@ private fun SideMenuActionItem(
                 color = MaterialTheme.colorScheme.onSurface
             )
             Icon(
-                imageVector = Icons.Default.ChevronLeft,
+                imageVector = Icons.Default.ArrowBack,
                 contentDescription = null,
                 tint = Primary
             )
