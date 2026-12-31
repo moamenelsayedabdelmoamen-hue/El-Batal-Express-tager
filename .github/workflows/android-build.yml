@@ -52,6 +52,8 @@ jobs:
           keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -dname "CN=Android Debug,O=Android,C=US" -keyalg RSA -keysize 2048 -validity 10000
       - name: Run Android unit tests
         run: gradle :app:testDebugUnitTest
+      - name: Verify optimized release bytecode with R8
+        run: gradle :app:minifyReleaseWithR8
       - name: Assemble debug APK
         run: gradle :app:assembleDebug
       - uses: actions/upload-artifact@v4
