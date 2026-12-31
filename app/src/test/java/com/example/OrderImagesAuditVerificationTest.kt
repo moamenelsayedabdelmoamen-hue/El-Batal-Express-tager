@@ -420,6 +420,53 @@ class OrderImagesAuditVerificationTest {
         assertEquals(listOf("ord_scope_a", "ord_scope_b"), callableRequests)
     }
 
+    // Scenario 10: an in-flight resolution started before logout cannot repopulate the cleared cache.
+    @Test
+    fun scenario10_inFlightStorageResolutionCannotRestoreCacheAfterSessionClear() = runTest {
+        val receiptPath = "orders/ord_epoch_810/receipts/receipt.jpg"
+        val staleUrl =
+            "https://firebasestorage.googleapis.com/v0/b/el-batal-express-956ae.appspot.com/o/orders%2Ford_epoch_810%2Freceipts%2Freceipt.jpg?alt=media&token=old-session"
+        val freshUrl =
+            "https://firebasestorage.googleapis.com/v0/b/el-batal-express-956ae.appspot.com/o/orders%2Ford_epoch_810%2Freceipts%2Freceipt.jpg?alt=media&token=new-session"
+        val started = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val releaseFirst = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val calls = AtomicInteger(0)
+
+        FirebaseStorageManager.storageUrlResolverDelegateForTest = object : FirebaseStorageManager.StorageUrlResolverDelegate {
+            override suspend fun getSdkDownloadUrl(storagePath: String): String {
+                assertEquals(receiptPath, storagePath)
+                return when (calls.incrementAndGet()) {
+                    1 -> {
+                        started.complete(Unit)
+                        releaseFirst.await()
+                        staleUrl
+                    }
+                    else -> freshUrl
+                }
+            }
+
+            override suspend fun getAuthorizedCallableUrl(storagePath: String, orderId: String?): String = ""
+        }
+
+        val oldSessionRequest = async {
+            FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(receiptPath, orderId = "ord_epoch_810")
+        }
+        started.await()
+
+        // Simulate merchant logout while the previous session still has an image request in flight.
+        FirebaseStorageManager.clearResolvedStorageUrlCache()
+        releaseFirst.complete(Unit)
+        assertEquals(staleUrl, oldSessionRequest.await())
+
+        // The next session must do a fresh resolution rather than reading the stale URL from memory.
+        val secondSessionUrl = FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(
+            receiptPath,
+            orderId = "ord_epoch_810"
+        )
+        assertEquals(freshUrl, secondSessionUrl)
+        assertEquals(2, calls.get())
+    }
+
     private fun readWorkspaceFile(relativePath: String): String {
         val candidates = listOf(
             File(relativePath),
