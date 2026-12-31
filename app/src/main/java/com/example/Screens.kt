@@ -2259,6 +2259,7 @@ fun RestaurantDashboardScreen(
     onRestaurantClick: () -> Unit = {},
     onPlansClick: () -> Unit = {},
     onPaymentsClick: () -> Unit = {},
+    onInboxClick: () -> Unit = {},
     onLogout: () -> Unit = {},
     onCaptainDashboardClick: () -> Unit = {},
     onEditOrder: ((Int) -> Unit)? = null,
@@ -2307,6 +2308,10 @@ fun RestaurantDashboardScreen(
                     onPaymentsClick = {
                         scope.launch { drawerState.close() }
                         onPaymentsClick()
+                    },
+                    onInboxClick = {
+                        scope.launch { drawerState.close() }
+                        onInboxClick()
                     },
                     onCaptainDashboardClick = {
                         scope.launch { drawerState.close() }
@@ -2660,6 +2665,7 @@ fun SideMenuContent(
     onViewAllOrders: () -> Unit,
     onPlansClick: () -> Unit,
     onPaymentsClick: () -> Unit = {},
+    onInboxClick: () -> Unit = {},
     onLogoutClick: () -> Unit,
     onCloseMenu: () -> Unit,
     onCaptainDashboardClick: () -> Unit = {}
@@ -2929,6 +2935,47 @@ fun SideMenuContent(
                         )
                     }
 
+                    Text(text = "❮", fontWeight = FontWeight.Bold, color = Primary)
+                }
+            }
+
+            // 2b. ✉️ البريد الوارد من إدارة البطل إكسبريس
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onInboxClick() }
+                    .testTag("side_menu_merchant_inbox_button"),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                ),
+                border = BorderStroke(1.dp, Primary.copy(alpha = 0.35f))
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier.size(42.dp).clip(RoundedCornerShape(10.dp))
+                            .background(Primary.copy(alpha = 0.15f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(text = "✉️", style = MaterialTheme.typography.titleMedium)
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "البريد الوارد",
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "رسائل وتنبيهات إدارة البطل إكسبريس",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     Text(text = "❮", fontWeight = FontWeight.Bold, color = Primary)
                 }
             }
