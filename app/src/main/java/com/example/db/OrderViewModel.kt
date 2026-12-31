@@ -489,6 +489,9 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         return user.uid == uid && user.isEmailVerified
     }
 
+    private fun isActiveMerchantListenerSession(uid: String): Boolean =
+        activeListenersUid == uid && isCurrentMerchantSession(uid)
+
     @Volatile
     private var latestSubscriptionSnapshot: RawSubscriptionSnapshot = RawSubscriptionSnapshot()
     @Volatile
@@ -625,6 +628,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         orderTrackingListener = firestore.collection("orders")
             .document(cleanOrderId)
             .addSnapshotListener { snapshot, error ->
+                if (!isActiveMerchantListenerSession(uid)) return@addSnapshotListener
                 if (error != null) {
                     if (error.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
                         Log.e("OrderViewModel", "PERMISSION_DENIED tracking order $cleanOrderId: ${error.message}")
@@ -771,6 +775,8 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
     private fun attachCaptainProfileListener(captId: String, orderId: String? = null) {
         captainTrackingListener?.remove()
         captainTrackingListener = null
+        val ownerUid = activeListenersUid ?: return
+        if (!isActiveMerchantListenerSession(ownerUid)) return
         currentTrackedCaptainId = captId
 
         val firestore = try {
@@ -783,6 +789,9 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         captainTrackingListener = firestore.collection("captains")
             .document(captId)
             .addSnapshotListener { captSnap, error ->
+                if (!isActiveMerchantListenerSession(ownerUid) || currentTrackedCaptainId != captId) {
+                    return@addSnapshotListener
+                }
                 if (error != null) {
                     if (error.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
                         Log.e("OrderViewModel", "PERMISSION_DENIED listening to captain $captId: ${error.message}")
@@ -796,6 +805,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                 try {
                     if (captSnap != null && captSnap.exists()) {
                         viewModelScope.launch(Dispatchers.IO) {
+                            if (!isActiveMerchantListenerSession(ownerUid) || currentTrackedCaptainId != captId) return@launch
                             try {
                                 val realName = captSnap.getAnyString(
                                     "name", "fullName", "full_name", "driver_name", "driverName", "displayName", "captainName", "userName"
@@ -826,6 +836,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                                 }
 
                                 withContext(Dispatchers.Main) {
+                                    if (!isActiveMerchantListenerSession(ownerUid) || currentTrackedCaptainId != captId) return@withContext
                                     val currentTracked = _trackedCaptainInfo.value
                                     if (currentTracked != null && (currentTracked.captainId == captId || currentTracked.captainId.isBlank())) {
                                         _trackedCaptainInfo.value = currentTracked.copy(
@@ -1503,6 +1514,8 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         captainId: String = "",
         onComplete: ((String) -> Unit)? = null
     ) {
+        val ownerUid = activeListenersUid ?: return
+        if (!isActiveMerchantListenerSession(ownerUid)) return
         val cleanPath = FirebaseStorageManager.extractStoragePathFromUrl(storagePath)
             .ifBlank { if (captainId.isNotBlank()) "captains/${captainId.trim()}/profile/profile.jpg" else "" }
         if (cleanPath.isEmpty()) {
@@ -1513,6 +1526,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         resolvedOrderStoragePhotoCache.remove(cleanPath)
 
         viewModelScope.launch(Dispatchers.IO) {
+            if (!isActiveMerchantListenerSession(ownerUid)) return@launch
             val resolved = try {
                 FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(
                     rawPathOrUrl = cleanPath,
@@ -1524,6 +1538,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             } catch (_: Exception) {
                 ""
             }
+            if (!isActiveMerchantListenerSession(ownerUid)) return@launch
             if (FirebaseStorageManager.isValidDisplayableCaptainPhoto(resolved)) {
                 resolvedOrderStoragePhotoCache[cleanPath] = resolved
                 if (captainId.isNotBlank()) {
@@ -1533,6 +1548,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 withContext(Dispatchers.Main) {
+                    if (!isActiveMerchantListenerSession(ownerUid)) return@withContext
                     val currentTracked = _trackedCaptainInfo.value
                     if (currentTracked != null && captainId.isNotBlank() && currentTracked.captainId == captainId.trim()) {
                         _trackedCaptainInfo.value = currentTracked.copy(photoUrl = resolved)
@@ -1552,6 +1568,8 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         captainOrderIds: Map<String, String> = emptyMap(),
         missingReceiptOrderIds: Set<String> = emptySet()
     ) {
+        val ownerUid = activeListenersUid ?: return
+        if (!isActiveMerchantListenerSession(ownerUid)) return
         val attemptTime = System.currentTimeMillis()
         val idsToQuery = captainIds.filter { id ->
             val prev = captainLookupTimestampMs[id] ?: 0L
@@ -1577,6 +1595,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         if (idsToQuery.isEmpty() && pathsToQuery.isEmpty() && receiptOrderIdsToDiscover.isEmpty()) return
 
         viewModelScope.launch(Dispatchers.IO) {
+            if (!isActiveMerchantListenerSession(ownerUid)) return@launch
             var updatedAny = false
             val db = try {
                 Firebase.firestore
@@ -1585,6 +1604,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             for ((rawPath, orderId) in pathsToQuery) {
+                if (!isActiveMerchantListenerSession(ownerUid)) return@launch
                 if (FirebaseStorageManager.isValidDisplayableCaptainPhoto(resolvedOrderStoragePhotoCache[rawPath])) continue
                 resolvedOrderStoragePhotoCache.remove(rawPath)
                 val resolved = FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(
@@ -1598,6 +1618,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             for (oid in receiptOrderIdsToDiscover) {
+                if (!isActiveMerchantListenerSession(ownerUid)) return@launch
                 val (foundUrl, foundPath) = FirebaseStorageManager.discoverOrderReceiptInStorage(oid)
                 if (foundUrl.isNotBlank() && foundPath.isNotBlank()) {
                     discoveredOrderReceiptCache[oid] = Pair(foundUrl, foundPath)
@@ -1607,6 +1628,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             for (captId in idsToQuery) {
+                if (!isActiveMerchantListenerSession(ownerUid)) return@launch
                 val orderId = captainOrderIds[captId]
                 try {
                     // Captain document IDs are Firebase Auth UIDs. Fetch only the assigned captain;
@@ -1659,6 +1681,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
 
             if (updatedAny) {
                 withContext(Dispatchers.Main) {
+                    if (!isActiveMerchantListenerSession(ownerUid)) return@withContext
                     val currentTracked = _trackedCaptainInfo.value
                     if (currentTracked != null && currentTracked.captainId.isNotBlank()) {
                         val cached = captainInfoCache[currentTracked.captainId]
