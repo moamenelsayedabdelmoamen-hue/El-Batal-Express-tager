@@ -411,9 +411,12 @@ test("Ongoing orders, Captain delivery workflow, Captain earnings protection, an
   await assertFails(
     merchDb.collection("orders").doc("ord_active").update({ capacityReleased: true })
   );
+  await assertFails(
+    merchDb.collection("orders").doc("ord_active").update({ capacityReleasedAt: new Date() })
+  );
 
-  // Merchant CAN still cancel an unassigned pending order
-  await assertSucceeds(
+  // Direct client cancellation is server-authoritative and must use merchantCancelOrder.
+  await assertFails(
     merchDb.collection("orders").doc("ord_pending").update({
       status: "cancelled",
       cancelReason: "إلغاء التاجر",
