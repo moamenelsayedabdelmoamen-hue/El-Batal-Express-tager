@@ -2280,7 +2280,10 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         onSuccess: () -> Unit = {},
         onError: (String) -> Unit = {}
     ) {
+        val ownerUid = safeCurrentUser()?.uid ?: return
+        if (!isCurrentMerchantSession(ownerUid)) return
         viewModelScope.launch {
+            if (!isCurrentMerchantSession(ownerUid)) return@launch
             if (!NetworkHelper.isNetworkAvailable(getApplication())) {
                 val noNetMsg = "أنت غير متصل بالإنترنت!"
                 _snackbarMessage.value = noNetMsg
@@ -2297,6 +2300,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                     orderId = matchedDoc.id,
                     confirmed = true
                 ).getOrElse { throw it }
+                if (!isCurrentMerchantSession(ownerUid)) return@launch
 
                 val docRealId = matchedDoc.id
                 _firestoreOrders.value = _firestoreOrders.value.map { item ->
@@ -2332,7 +2336,10 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         onSuccess: () -> Unit = {},
         onError: (String) -> Unit = {}
     ) {
+        val ownerUid = safeCurrentUser()?.uid ?: return
+        if (!isCurrentMerchantSession(ownerUid)) return
         viewModelScope.launch {
+            if (!isCurrentMerchantSession(ownerUid)) return@launch
             if (!NetworkHelper.isNetworkAvailable(getApplication())) {
                 val noNetMsg = "أنت غير متصل بالإنترنت!"
                 _snackbarMessage.value = noNetMsg
@@ -2355,6 +2362,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                     confirmed = false,
                     rejectionReason = reason.trim()
                 ).getOrElse { throw it }
+                if (!isCurrentMerchantSession(ownerUid)) return@launch
 
                 val docRealId = matchedDoc.id
                 _firestoreOrders.value = _firestoreOrders.value.map { item ->
@@ -2391,7 +2399,10 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         onSuccess: () -> Unit = {},
         onError: ((String) -> Unit)? = null
     ) {
+        val ownerUid = safeCurrentUser()?.uid ?: return
+        if (!isCurrentMerchantSession(ownerUid)) return
         viewModelScope.launch {
+            if (!isCurrentMerchantSession(ownerUid)) return@launch
             if (!NetworkHelper.isNetworkAvailable(getApplication())) {
                 val noNetMsg = "لا يمكن إلغاء الطلب: أنت غير متصل بالإنترنت!"
                 _snackbarMessage.value = noNetMsg
@@ -2406,6 +2417,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                     orderId = matchedDoc.id,
                     reason = reason
                 ).getOrElse { throw it }
+                if (!isCurrentMerchantSession(ownerUid)) return@launch
 
                 val docRealId = matchedDoc.id
                 pendingCreatedOrders.remove(docRealId)
@@ -2470,7 +2482,10 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             NetworkHelper.notifyNoInternet(getApplication(), "تعديل بيانات الطلب")
             return
         }
+        val ownerUid = safeCurrentUser()?.uid ?: return
+        if (!isCurrentMerchantSession(ownerUid)) return
         viewModelScope.launch {
+            if (!isCurrentMerchantSession(ownerUid)) return@launch
             try {
                 val matchedDoc = findMerchantOrderDocument(orderId)
                     ?: throw IllegalStateException("الطلب غير موجود في قاعدة البيانات")
@@ -2494,6 +2509,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                     deliveryNotes = existingNotes,
                     serviceFee = serviceFee
                 ).getOrElse { throw it }
+                if (!isCurrentMerchantSession(ownerUid)) return@launch
 
                 // Update local Room only after the server has accepted the change.
                 repository.updateOrderDetails(
