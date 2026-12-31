@@ -5966,15 +5966,14 @@ fun OrderManagementSection(
             }
         }
 
-        // 💡 3. Status Filter Chips (جارية / بانتظار تأكيد البيانات / مكتملة / ملغية)
-        val displayedFilters = remember(showAllFilter, hasRejectedOrders) {
-            val baseFilters = OrderStatusFilter.entries.filter {
-                it != OrderStatusFilter.REJECTED_DATA || hasRejectedOrders
-            }
-            if (showAllFilter) {
-                baseFilters
-            } else {
-                baseFilters.filter { it != OrderStatusFilter.ALL }
+        // 💡 3. Status Filter Chips
+        // "الكل" remains the internal default (so the date view shows every matching order),
+        // but its chip is hidden. On the home screen, completed and cancelled chips are hidden.
+        val displayedFilters = remember(showTabs, hasRejectedOrders) {
+            OrderStatusFilter.entries.filter { filter ->
+                filter != OrderStatusFilter.ALL &&
+                    (filter != OrderStatusFilter.REJECTED_DATA || hasRejectedOrders) &&
+                    (showTabs || (filter != OrderStatusFilter.COMPLETED && filter != OrderStatusFilter.CANCELLED))
             }
         }
 
@@ -6027,18 +6026,20 @@ fun OrderManagementSection(
                 // Home Screen: Show all orders so active, completed, and cancelled filters work accurately
                 orders
             } else if (activeTab == OrderTab.TODAY) {
-                val matchingToday = orders.filter {
+                // Show today's orders (plus still-active orders carried over from an earlier day).
+                // Never fall back to the complete history when today's list is empty.
+                orders.filter {
                     it.orderDate.contains(todayDateString) || isOrderInProgress(it.status)
                 }
-                if (matchingToday.isNotEmpty()) matchingToday else orders
             } else {
+                // A selected day must show only that day's orders. With no date selected,
+                // show the previous-order history, excluding today's orders.
                 if (selectedDateString.isNotBlank()) {
                     orders.filter { it.orderDate.contains(selectedDateString) }
                 } else {
-                    val previousOrders = orders.filter {
+                    orders.filter {
                         isOrderCompleted(it.status) || isOrderCancelled(it.status) || !it.orderDate.contains(todayDateString)
                     }
-                    if (previousOrders.isNotEmpty()) previousOrders else orders
                 }
             }
         }
