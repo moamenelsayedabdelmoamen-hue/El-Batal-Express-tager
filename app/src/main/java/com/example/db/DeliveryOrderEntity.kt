@@ -1,9 +1,10 @@
 package com.example.db
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
-@Entity(tableName = "delivery_orders")
+@Entity(tableName = "delivery_orders", indices = [Index(value = ["firestoreOrderId"])])
 data class DeliveryOrderEntity(
     @PrimaryKey(autoGenerate = true)
     val id: Int = 0,
