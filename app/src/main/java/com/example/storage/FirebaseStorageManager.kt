@@ -81,6 +81,29 @@ object FirebaseStorageManager {
     private val migrationAuditLog = ConcurrentHashMap<String, ImageMigrationRecord>()
     private val resolvedStorageUrlCache = ConcurrentHashMap<String, String>()
 
+    private const val MAX_RESOLVED_STORAGE_URL_CACHE_ENTRIES = 256
+
+    /**
+     * Cache by the full caller scope. Order-scoped signed URLs must never be stored
+     * under a path-only key because another order/merchant may not be authorized for it.
+     * Keep the in-memory cache bounded for long-lived app sessions.
+     */
+    private fun cacheResolvedStorageUrl(key: String, url: String) {
+        if (key.isBlank() || url.isBlank()) return
+        if (!resolvedStorageUrlCache.containsKey(key) &&
+            resolvedStorageUrlCache.size >= MAX_RESOLVED_STORAGE_URL_CACHE_ENTRIES
+        ) {
+            val iterator = resolvedStorageUrlCache.keys.iterator()
+            var remaining = (resolvedStorageUrlCache.size - MAX_RESOLVED_STORAGE_URL_CACHE_ENTRIES + 1)
+                .coerceAtLeast(1)
+            while (iterator.hasNext() && remaining > 0) {
+                resolvedStorageUrlCache.remove(iterator.next())
+                remaining--
+            }
+        }
+        resolvedStorageUrlCache[key] = url
+    }
+
     fun getMigrationRecordsForMerchant(merchantUid: String): List<ImageMigrationRecord> {
         return migrationAuditLog.values
             .filter { it.merchantUid == merchantUid }
@@ -242,10 +265,15 @@ object FirebaseStorageManager {
 
     private val inFlightStorageResolutions = ConcurrentHashMap<String, kotlinx.coroutines.Deferred<String>>()
 
-    fun clearResolvedStorageUrlCacheForTest() {
+    /** Clears account-scoped image URLs when the merchant session ends or changes. */
+    fun clearResolvedStorageUrlCache() {
         resolvedStorageUrlCache.clear()
         inFlightStorageResolutions.clear()
         lastResolutionDiagnostics.clear()
+    }
+
+    internal fun clearResolvedStorageUrlCacheForTest() {
+        clearResolvedStorageUrlCache()
     }
 
     /**
@@ -570,15 +598,13 @@ object FirebaseStorageManager {
         val cacheKey = if (cleanOrderId.isNotEmpty()) "$normalizedPath|$cleanOrderId" else normalizedPath
 
         if (!bypassCache) {
-            val cached = resolvedStorageUrlCache[cacheKey] ?: resolvedStorageUrlCache[normalizedPath]
+            val cached = resolvedStorageUrlCache[cacheKey]
             if (cached != null) {
                 if (isValidDisplayableCaptainPhoto(cached)) return@withContext cached
                 resolvedStorageUrlCache.remove(cacheKey)
-                resolvedStorageUrlCache.remove(normalizedPath)
             }
         } else {
             resolvedStorageUrlCache.remove(cacheKey)
-            resolvedStorageUrlCache.remove(normalizedPath)
         }
 
         val existingInFlight = if (!bypassCache) inFlightStorageResolutions[cacheKey] else null
@@ -612,8 +638,7 @@ object FirebaseStorageManager {
             }
 
             if (sdkUrl.isNotEmpty()) {
-                resolvedStorageUrlCache[normalizedPath] = sdkUrl
-                resolvedStorageUrlCache[cacheKey] = sdkUrl
+                cacheResolvedStorageUrl(cacheKey, sdkUrl)
                 lastResolutionDiagnostics.remove(normalizedPath)
                 sdkUrl
             } else {
@@ -623,8 +648,7 @@ object FirebaseStorageManager {
                         orderId = cleanOrderId.ifBlank { null }
                     )
                     if (isValidDisplayableCaptainPhoto(signedUrl)) {
-                        resolvedStorageUrlCache[normalizedPath] = signedUrl
-                        resolvedStorageUrlCache[cacheKey] = signedUrl
+                        cacheResolvedStorageUrl(cacheKey, signedUrl)
                         lastResolutionDiagnostics.remove(normalizedPath)
                         signedUrl
                     } else {
@@ -719,8 +743,7 @@ object FirebaseStorageManager {
                 val itemPath = item.path.removePrefix("/")
                 val resolvedUrl = tryResolveFromStorageRef(item)
                 if (isValidDisplayableCaptainPhoto(resolvedUrl)) {
-                    resolvedStorageUrlCache[itemPath] = resolvedUrl
-                    resolvedStorageUrlCache["$itemPath|$cleanOrderId"] = resolvedUrl
+                    cacheResolvedStorageUrl("$itemPath|$cleanOrderId", resolvedUrl)
                     return@withContext Pair(resolvedUrl, itemPath)
                 }
             } catch (ce: kotlinx.coroutines.CancellationException) {
@@ -950,7 +973,7 @@ object FirebaseStorageManager {
             if (!isFirebaseStorageUrl(downloadUrl)) {
                 throw IllegalStateException("تعذر التحقق من رابط الإيصال على Firebase Storage")
             }
-            resolvedStorageUrlCache[storagePath] = downloadUrl
+            cacheResolvedStorageUrl(storagePath, downloadUrl)
             safeLogD("Uploaded subscription receipt to Firebase Storage ($storagePath)")
             Result.success(
                 StorageUploadResult(
@@ -1015,7 +1038,7 @@ object FirebaseStorageManager {
             if (!isFirebaseStorageUrl(downloadUrl)) {
                 throw IllegalStateException("تعذر استخراج رابط تحميل صالح من Firebase Storage")
             }
-            resolvedStorageUrlCache[storagePath] = downloadUrl
+            cacheResolvedStorageUrl(storagePath, downloadUrl)
             safeLogD("Uploaded merchant logo to Firebase Storage ($storagePath)")
             Result.success(
                 StorageUploadResult(
