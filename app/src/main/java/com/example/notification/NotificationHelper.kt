@@ -245,7 +245,8 @@ object NotificationHelper {
         title: String,
         body: String,
         notificationId: Int,
-        orderId: String? = null
+        orderId: String? = null,
+        inboxNotificationId: String? = null
     ) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -264,8 +265,13 @@ object NotificationHelper {
             }
             val openAppIntent = Intent(context, com.example.MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
-                putExtra(com.example.MainActivity.EXTRA_START_DESTINATION, com.example.MainActivity.START_DESTINATION_DASHBOARD)
+                putExtra(
+                    com.example.MainActivity.EXTRA_START_DESTINATION,
+                    if (normalizedType == "ADMIN_NOTIFICATION") com.example.MainActivity.START_DESTINATION_INBOX
+                    else com.example.MainActivity.START_DESTINATION_DASHBOARD
+                )
                 if (!orderId.isNullOrBlank()) putExtra("notification_order_id", orderId)
+                if (!inboxNotificationId.isNullOrBlank()) putExtra("merchant_notification_id", inboxNotificationId)
                 putExtra("notification_type", type)
             }
             val pendingIntent = PendingIntent.getActivity(
