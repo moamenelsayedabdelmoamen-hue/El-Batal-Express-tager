@@ -2675,574 +2675,203 @@ fun SideMenuContent(
             .fillMaxHeight()
             .fillMaxWidth()
             .background(MaterialTheme.colorScheme.surface)
-            .padding(16.dp)
-            .verticalScroll(rememberScrollState()),
+            .padding(horizontal = 16.dp, vertical = 18.dp),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Header of Side Menu
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 8.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .background(Primary.copy(alpha = 0.15f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(text = "☰", style = MaterialTheme.typography.titleMedium, color = Primary)
-                    }
-                    Text(
-                        text = stringResource(R.string.side_menu_title),
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                }
-
-                IconButton(onClick = onCloseMenu) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "إغلاق القائمة",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-
-            // 1. 🏪 بيانات المطعم (Restaurant Data Card)
+            // Profile is the first and only header element in the drawer.
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { onRestaurantClick() },
-                shape = RoundedCornerShape(16.dp),
+                    .clickable { onRestaurantClick() }
+                    .testTag("side_menu_profile_button"),
+                shape = RoundedCornerShape(18.dp),
                 colors = CardDefaults.cardColors(
-                    containerColor = Primary.copy(alpha = 0.08f)
-                ),
-                border = BorderStroke(1.dp, Primary.copy(alpha = 0.3f))
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        // Restaurant Cover / Merchant Avatar
-                        val merchantAvatar = profile.photoUrl ?: profile.imageUri ?: profile.logoUrl
-                        Box(
-                            modifier = Modifier
-                                .size(56.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.surface)
-                                .border(2.dp, Primary, CircleShape),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            if (!merchantAvatar.isNullOrEmpty()) {
-                                AsyncImage(
-                                    model = FirebaseStorageManager.resolveDisplayableImageModel(merchantAvatar),
-                                    contentDescription = profile.name,
-                                    modifier = Modifier.fillMaxSize().clip(CircleShape),
-                                    contentScale = ContentScale.Crop
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Default.Person,
-                                    contentDescription = profile.name,
-                                    tint = Primary,
-                                    modifier = Modifier.size(32.dp)
-                                )
-                            }
-                        }
-
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(
-                                    text = "🏪",
-                                    style = MaterialTheme.typography.bodySmall
-                                )
-                                Text(
-                                    text = profile.name.ifBlank { "تاجر البطل" },
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                            }
-                            if (profile.category.isNotBlank()) {
-                                Text(
-                                    text = "التصنيف: ${profile.category}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Primary,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                            if (profile.phone.isNotBlank()) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Phone,
-                                        contentDescription = null,
-                                        tint = Primary,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    Text(
-                                        text = profile.phone,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                            val merchantEmail = profile.email.ifBlank { Firebase.auth.currentUser?.email.orEmpty() }
-                            if (merchantEmail.isNotBlank()) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Email,
-                                        contentDescription = null,
-                                        tint = Primary,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    Text(
-                                        text = merchantEmail,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1
-                                    )
-                                }
-                            }
-                            if (profile.address.isNotBlank()) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.LocationOn,
-                                        contentDescription = null,
-                                        tint = Primary,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    Text(
-                                        text = profile.address,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    val isProfileIncomplete = profile.name.isBlank() || profile.phone.isBlank() || (profile.imageUri.isNullOrBlank() && profile.photoUrl.isNullOrBlank())
-                    if (isProfileIncomplete) {
-                        Surface(
-                            color = Color(0xFFFFF3E0),
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, Color(0xFFFFB74D)),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                text = "⚠️ بيانات الحساب غير مكتملة - اضغط للإكمال",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color(0xFFE65100),
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
-                        }
-                    } else {
-                        Surface(
-                            color = Primary.copy(alpha = 0.15f),
-                            shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                text = stringResource(R.string.edit_data_hint),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Primary,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
-                }
-            }
-
-            // 2. 📦 سجل الطلبات (Order History)
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onViewAllOrders() },
-                shape = RoundedCornerShape(14.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-                ),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(42.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Primary.copy(alpha = 0.15f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(text = "📦", style = MaterialTheme.typography.titleMedium)
-                    }
-
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = stringResource(R.string.menu_order_history),
-                            style = MaterialTheme.typography.bodyLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = "عرض كافة الطلبات السابقة والحالية وحالة المندوب",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-
-                    Text(text = "❮", fontWeight = FontWeight.Bold, color = Primary)
-                }
-            }
-
-            // 2b. ✉️ البريد الوارد من إدارة البطل إكسبريس
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onInboxClick() }
-                    .testTag("side_menu_merchant_inbox_button"),
-                shape = RoundedCornerShape(14.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                    containerColor = Primary.copy(alpha = 0.10f)
                 ),
                 border = BorderStroke(1.dp, Primary.copy(alpha = 0.35f))
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Box(
-                        modifier = Modifier.size(42.dp).clip(RoundedCornerShape(10.dp))
-                            .background(Primary.copy(alpha = 0.15f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(text = "✉️", style = MaterialTheme.typography.titleMedium)
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "البريد الوارد",
-                            style = MaterialTheme.typography.bodyLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = "رسائل وتنبيهات إدارة البطل إكسبريس",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Text(text = "❮", fontWeight = FontWeight.Bold, color = Primary)
-                }
-            }
-
-            // 3. 💳 الباقة الحالية (Current Subscription Plan - Connected to Firestore `subscriptions`)
-            val statusVisual = remember(subscriptionStatus) { resolveSubscriptionStatusVisual(subscriptionStatus) }
-            val isPlanActive = statusVisual.isActive
-            val planStatusLabel = statusVisual.badgeText
-            val planStatusBadgeColor = statusVisual.accentColor
-            val formattedRenewalDate = remember(subscriptionStatus, isPlanActive) {
-                val endMillis = subscriptionStatus.endDateMillis
-                when {
-                    isPlanActive && endMillis != null && endMillis > 0L -> {
-                        val formatted = SimpleDateFormat("dd MMMM yyyy", Locale("ar")).format(Date(endMillis))
-                        "ينتهي في: $formatted • متبقي ${subscriptionStatus.remainingTimeLabel()}"
-                    }
-                    subscriptionStatus.isPendingReview || subscriptionStatus.isPending ->
-                        "طلب الاشتراك قيد مراجعة الإدارة (فودافون كاش)"
-                    subscriptionStatus.isResubmissionRequired ->
-                        "مطلوب إعادة إرسال الإيصال: ${subscriptionStatus.resubmissionReason ?: subscriptionStatus.message ?: "يرجى رفع صورة واضحة للإيصال"}"
-                    subscriptionStatus.isRejected ->
-                        "سبب الرفض: ${subscriptionStatus.rejectionReason ?: subscriptionStatus.message ?: "يرجى مراجعة الإدارة وإعادة الإرسال"}"
-                    subscriptionStatus.isSuspended || subscriptionStatus.isCancelled || subscriptionStatus.isExpired || subscriptionStatus.isOfflineUnverified ->
-                        subscriptionStatus.message ?: "يرجى التواصل مع الإدارة أو تجديد الاشتراك"
-                    else ->
-                        "لم يتم الاشتراك بعد — اشترك الآن عبر فودافون كاش"
-                }
-            }
-            val selectedPlanDisplay = remember(subscriptionStatus, isPlanActive) {
-                when {
-                    isPlanActive -> {
-                        val baseName = subscriptionStatus.planName.ifBlank { "الباقة الأساسية" }
-                        if (subscriptionStatus.maxCaptains > 0 && !baseName.contains("كابتن")) {
-                            "$baseName (${subscriptionStatus.maxCaptains} كابتن - ${subscriptionStatus.price} ج.م)"
-                        } else {
-                            baseName
-                        }
-                    }
-                    subscriptionStatus.isPendingReview && subscriptionStatus.planId.isNotBlank() ->
-                        "${subscriptionStatus.planName} (قيد مراجعة الإدارة)"
-                    subscriptionStatus.isResubmissionRequired ->
-                        "مطلوب إعادة إرسال الإيصال"
-                    subscriptionStatus.isRejected ->
-                        "تم رفض طلب الاشتراك"
-                    else -> "لم يتم الاشتراك في باقة"
-                }
-            }
-
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onPlansClick() },
-                shape = RoundedCornerShape(14.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-                ),
-                border = BorderStroke(1.dp, Primary.copy(alpha = 0.4f))
-            ) {
-                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(14.dp),
+                        .padding(18.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
+                    val merchantAvatar = profile.photoUrl ?: profile.imageUri ?: profile.logoUrl
                     Box(
                         modifier = Modifier
-                            .size(42.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Primary.copy(alpha = 0.2f)),
+                            .size(68.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.surface)
+                            .border(2.dp, Primary, CircleShape),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(text = "💳", style = MaterialTheme.typography.titleMedium)
-                    }
-
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text(
-                                text = stringResource(R.string.menu_current_plan),
-                                style = MaterialTheme.typography.bodyLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onSurface
+                        if (!merchantAvatar.isNullOrBlank()) {
+                            AsyncImage(
+                                model = FirebaseStorageManager.resolveDisplayableImageModel(merchantAvatar),
+                                contentDescription = profile.name,
+                                modifier = Modifier.fillMaxSize().clip(CircleShape),
+                                contentScale = ContentScale.Crop
                             )
-                            Surface(
-                                color = planStatusBadgeColor,
-                                shape = RoundedCornerShape(6.dp)
-                            ) {
-                                Text(
-                                    text = planStatusLabel,
-                                    color = Color.White,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
-                            }
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Person,
+                                contentDescription = profile.name,
+                                tint = Primary,
+                                modifier = Modifier.size(36.dp)
+                            )
                         }
-                        Text(
-                            text = "الباقة: $selectedPlanDisplay",
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = Primary
-                        )
-                        Text(
-                            text = formattedRenewalDate,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
                     }
-
-                    Text(text = "❮", fontWeight = FontWeight.Bold, color = Primary)
+                    Text(
+                        text = profile.name.ifBlank {
+                            Firebase.auth.currentUser?.email?.substringBefore("@") ?: "تاجر البطل"
+                        },
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2
+                    )
+                    Icon(
+                        imageVector = Icons.Default.ArrowBack,
+                        contentDescription = null,
+                        tint = Primary
+                    )
                 }
             }
 
-            // 3b. 🧾 سجل المدفوعات (Payments History)
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onPaymentsClick() }
-                    .testTag("side_menu_payments_button"),
-                shape = RoundedCornerShape(14.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-                ),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(42.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Color(0xFF1B873F).copy(alpha = 0.14f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(text = "🧾", style = MaterialTheme.typography.titleMedium)
-                    }
+            SideMenuActionItem(
+                title = stringResource(R.string.menu_order_history),
+                icon = "📦",
+                onClick = onViewAllOrders
+            )
+            SideMenuActionItem(
+                title = "البريد الوارد",
+                icon = "✉️",
+                onClick = onInboxClick,
+                testTag = "side_menu_merchant_inbox_button"
+            )
+            SideMenuActionItem(
+                title = stringResource(R.string.menu_current_plan),
+                icon = "💳",
+                onClick = onPlansClick
+            )
+            SideMenuActionItem(
+                title = stringResource(R.string.menu_payments_history),
+                icon = "🧾",
+                onClick = onPaymentsClick,
+                testTag = "side_menu_payments_button"
+            )
 
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = stringResource(R.string.menu_payments_history),
-                            style = MaterialTheme.typography.bodyLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = "عرض جميع الدفعات المسجلة لحسابك من الإدارة",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-
-                    Text(text = "❮", fontWeight = FontWeight.Bold, color = Primary)
-                }
-            }
-
-            // 4. 🌓 مظهر التطبيق (الوضع النهاري / الوضع الداكن)
             val sideMenuContext = androidx.compose.ui.platform.LocalContext.current
             val isDarkSideMenu by ThemeManager.isDarkModeState.collectAsStateWithLifecycle()
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { ThemeManager.toggleTheme(sideMenuContext) },
+                    .clickable { ThemeManager.toggleTheme(sideMenuContext) }
+                    .testTag("side_menu_theme_button"),
                 shape = RoundedCornerShape(14.dp),
                 colors = CardDefaults.cardColors(
                     containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
                 ),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(14.dp),
+                        .padding(horizontal = 16.dp, vertical = 17.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(42.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (isDarkSideMenu) Primary.copy(alpha = 0.15f) else Color(0xFF3F51B5).copy(alpha = 0.15f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = if (isDarkSideMenu) Icons.Filled.LightMode else Icons.Filled.DarkMode,
-                            contentDescription = null,
-                            tint = if (isDarkSideMenu) Primary else Color(0xFF3F51B5),
-                            modifier = Modifier.size(24.dp)
-                        )
-                    }
-
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = stringResource(R.string.app_display_mode),
-                            style = MaterialTheme.typography.bodyLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = if (isDarkSideMenu) stringResource(R.string.theme_dark_mode) else stringResource(R.string.theme_day_mode),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-
+                    Icon(
+                        imageVector = if (isDarkSideMenu) Icons.Filled.LightMode else Icons.Filled.DarkMode,
+                        contentDescription = null,
+                        tint = Primary,
+                        modifier = Modifier.size(24.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.app_display_mode),
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
                     Switch(
                         checked = !isDarkSideMenu,
-                        onCheckedChange = { ThemeManager.toggleTheme(sideMenuContext) },
-                        thumbContent = {
-                            Icon(
-                                imageVector = if (isDarkSideMenu) Icons.Filled.DarkMode else Icons.Filled.LightMode,
-                                contentDescription = null,
-                                modifier = Modifier.size(14.dp)
-                            )
-                        }
+                        onCheckedChange = { ThemeManager.toggleTheme(sideMenuContext) }
                     )
                 }
             }
         }
 
-        // Bottom Area: 🚪 تسجيل الخروج (Logout Button)
-        Column(
+        Button(
+            onClick = onLogoutClick,
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 24.dp, bottom = 8.dp)
+                .padding(top = 16.dp)
+                .height(52.dp)
+                .testTag("side_menu_logout_button"),
+            shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = MaterialTheme.colorScheme.errorContainer,
+                contentColor = MaterialTheme.colorScheme.onErrorContainer
+            )
         ) {
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-            Spacer(modifier = Modifier.height(16.dp))
+            Text(
+                text = stringResource(R.string.menu_logout),
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.error
+            )
+        }
+    }
+}
 
-            Button(
-                onClick = onLogoutClick,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp),
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.errorContainer,
-                    contentColor = MaterialTheme.colorScheme.onErrorContainer
-                )
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center
-                ) {
-                    Text(
-                        text = "🚪",
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = stringResource(R.string.menu_logout),
-                        style = MaterialTheme.typography.bodyLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                }
-            }
+@Composable
+private fun SideMenuActionItem(
+    title: String,
+    icon: String,
+    onClick: () -> Unit,
+    testTag: String? = null
+) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .then(if (testTag != null) Modifier.testTag(testTag) else Modifier),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+        ),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 17.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Text(text = icon, style = MaterialTheme.typography.titleLarge)
+            Text(
+                text = title,
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Icon(
+                imageVector = Icons.Default.ArrowBack,
+                contentDescription = null,
+                tint = Primary
+            )
         }
     }
 }
