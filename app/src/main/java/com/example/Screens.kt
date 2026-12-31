@@ -5333,9 +5333,10 @@ fun OrderManagementSection(
     var showDatePickerDialog by remember { mutableStateOf(false) }
     // Keep history rendering bounded so large archives do not compose every card at once.
     // Older orders remain reachable through the explicit load-more action below.
-    var visibleOrdersLimit by remember { mutableIntStateOf(20) }
-    LaunchedEffect(activeTab, activeFilter, selectedDateString, showTabs) {
-        visibleOrdersLimit = 20
+    // Key the state to the active filter so it resets during the same composition,
+    // before rendering the newly selected tab/date/filter.
+    var visibleOrdersLimit by remember(activeTab, activeFilter, selectedDateString, showTabs) {
+        mutableIntStateOf(20)
     }
 
     val todayDateString = remember {
