@@ -22,11 +22,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.WifiOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -52,6 +54,8 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import com.example.db.OrderViewModel
 import com.example.network.NetworkHelper
+import com.example.remoteconfig.MerchantRemoteConfig
+import com.example.remoteconfig.MerchantRemoteConfigSnapshot
 import com.example.notification.MerchantMessagingService
 import com.example.ui.subscription.MerchantPaymentsScreen
 import com.example.ui.subscription.VodafoneCashPaymentScreen
@@ -140,6 +144,12 @@ class MainActivity : ComponentActivity() {
     setContent {
       val isDarkMode by ThemeManager.isDarkModeState.collectAsStateWithLifecycle()
       ElBatalExpressTheme(darkTheme = isDarkMode, dynamicColor = false) {
+        var remoteConfigSnapshot by remember { mutableStateOf(MerchantRemoteConfigSnapshot()) }
+        LaunchedEffect(Unit) {
+          MerchantRemoteConfig.fetchAndActivate(this@MainActivity) { snapshot ->
+            remoteConfigSnapshot = snapshot
+          }
+        }
         val navController = rememberNavController()
         val orderViewModel: OrderViewModel = viewModel()
         val pushNotification by orderViewModel.pushNotificationState.collectAsStateWithLifecycle()
@@ -383,6 +393,7 @@ class MainActivity : ComponentActivity() {
                       }
                     },
                     onEditOrder = { id -> navController.navigate(EditOrderRoute(id)) },
+                    ordersEnabled = remoteConfigSnapshot.ordersEnabled,
                     orderViewModel = orderViewModel
                   )
                 }
@@ -429,12 +440,25 @@ class MainActivity : ComponentActivity() {
                   }
                 }
                 if (safeCurrentFirebaseUser()?.isEmailVerified == true) {
-                  OrderCourierScreen(
-                    onBack = { navController.popBackStack() },
-                    onOrderSubmitted = { navController.navigate(OrderHistoryRoute) },
-                    onSubscribeClick = { navController.navigate(SubscriptionRoute) },
-                    orderViewModel = orderViewModel
-                  )
+                  if (remoteConfigSnapshot.ordersEnabled) {
+                    OrderCourierScreen(
+                      onBack = { navController.popBackStack() },
+                      onOrderSubmitted = { navController.navigate(OrderHistoryRoute) },
+                      onSubscribeClick = { navController.navigate(SubscriptionRoute) },
+                      orderViewModel = orderViewModel
+                    )
+                  } else {
+                    AlertDialog(
+                      onDismissRequest = { navController.popBackStack() },
+                      title = { Text("استقبال الطلبات متوقف") },
+                      text = { Text("لا يمكن إرسال طلب جديد حاليًا. يرجى المحاولة لاحقًا.") },
+                      confirmButton = {
+                        TextButton(onClick = { navController.popBackStack() }) {
+                          Text("حسنًا")
+                        }
+                      }
+                    )
+                  }
                 }
               }
               composable<OrderHistoryRoute> {
@@ -449,7 +473,17 @@ class MainActivity : ComponentActivity() {
                 if (safeCurrentFirebaseUser()?.isEmailVerified == true) {
                   OrderHistoryScreen(
                     onBack = { navController.popBackStack() },
-                    onRequestNewOrder = { navController.navigate(OrderCourierRoute) },
+                    onRequestNewOrder = {
+                      if (remoteConfigSnapshot.ordersEnabled) {
+                        navController.navigate(OrderCourierRoute)
+                      } else {
+                        android.widget.Toast.makeText(
+                          context,
+                          "استقبال الطلبات متوقف مؤقتًا.",
+                          android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                      }
+                    },
                     onEditOrder = { id -> navController.navigate(EditOrderRoute(id)) },
                     orderViewModel = orderViewModel
                   )
@@ -521,6 +555,58 @@ class MainActivity : ComponentActivity() {
             notification = pushNotification,
             onDismiss = { orderViewModel.dismissPushNotification() }
           )
+
+          if (remoteConfigSnapshot.maintenanceMode || !remoteConfigSnapshot.merchantAppEnabled) {
+            AlertDialog(
+              onDismissRequest = {},
+              title = {
+                Text(
+                  if (remoteConfigSnapshot.maintenanceMode) "التطبيق تحت الصيانة"
+                  else "التطبيق غير متاح حاليًا"
+                )
+              },
+              text = {
+                Text(
+                  if (!remoteConfigSnapshot.merchantAppEnabled && !remoteConfigSnapshot.maintenanceMode)
+                    "تم إيقاف تطبيق التاجر مؤقتًا من الإدارة. يرجى المحاولة لاحقًا."
+                  else remoteConfigSnapshot.maintenanceMessage
+                )
+              },
+              confirmButton = {}
+            )
+          } else if (remoteConfigSnapshot.updateRequired) {
+            AlertDialog(
+              onDismissRequest = {},
+              title = { Text("يتوفر تحديث إلزامي") },
+              text = {
+                Text(
+                  "يرجى تحديث تطبيق البطل إكسبريس إلى الإصدار " +
+                    remoteConfigSnapshot.minimumAppVersion +
+                    " لمتابعة الاستخدام."
+                )
+              },
+              confirmButton = {
+                TextButton(
+                  onClick = {
+                    val updateUrl = remoteConfigSnapshot.appUpdateUrl.ifBlank {
+                      "https://play.google.com/store/apps/details?id=$packageName"
+                    }
+                    runCatching {
+                      startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(updateUrl)))
+                    }.onFailure {
+                      android.widget.Toast.makeText(
+                        this@MainActivity,
+                        "تعذر فتح رابط التحديث. يرجى تحديث التطبيق من Google Play.",
+                        android.widget.Toast.LENGTH_LONG
+                      ).show()
+                    }
+                  }
+                ) {
+                  Text("تحديث الآن")
+                }
+              }
+            )
+          }
         }
       }
     }
