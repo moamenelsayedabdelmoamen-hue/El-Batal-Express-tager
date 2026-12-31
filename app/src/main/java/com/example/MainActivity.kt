@@ -145,10 +145,11 @@ class MainActivity : ComponentActivity() {
       val isDarkMode by ThemeManager.isDarkModeState.collectAsStateWithLifecycle()
       ElBatalExpressTheme(darkTheme = isDarkMode, dynamicColor = false) {
         var remoteConfigSnapshot by remember { mutableStateOf(MerchantRemoteConfigSnapshot()) }
-        LaunchedEffect(Unit) {
-          MerchantRemoteConfig.fetchAndActivate(this@MainActivity) { snapshot ->
+        DisposableEffect(Unit) {
+          val registration = MerchantRemoteConfig.start(this@MainActivity) { snapshot ->
             remoteConfigSnapshot = snapshot
           }
+          onDispose { registration.remove() }
         }
         val navController = rememberNavController()
         val orderViewModel: OrderViewModel = viewModel()
@@ -375,7 +376,17 @@ class MainActivity : ComponentActivity() {
                 }
                 if (safeCurrentFirebaseUser()?.isEmailVerified == true) {
                   RestaurantDashboardScreen(
-                    onRequestCaptain = { navController.navigate(OrderCourierRoute) },
+                    onRequestCaptain = {
+                      if (remoteConfigSnapshot.ordersEnabled) {
+                        navController.navigate(OrderCourierRoute)
+                      } else {
+                        android.widget.Toast.makeText(
+                          context,
+                          "استقبال الطلبات متوقف مؤقتًا.",
+                          android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                      }
+                    },
                     onViewAllOrders = { navController.navigate(OrderHistoryRoute) },
                     onRestaurantClick = { navController.navigate(RestaurantDetailsRoute) },
                     onPlansClick = { navController.navigate(SubscriptionRoute) },
@@ -426,7 +437,17 @@ class MainActivity : ComponentActivity() {
               }
               composable<HomeRoute> {
                 HomeScreen(
-                  onRequestCourier = { navController.navigate(OrderCourierRoute) },
+                  onRequestCourier = {
+                    if (remoteConfigSnapshot.ordersEnabled) {
+                      navController.navigate(OrderCourierRoute)
+                    } else {
+                      android.widget.Toast.makeText(
+                        context,
+                        "استقبال الطلبات متوقف مؤقتًا.",
+                        android.widget.Toast.LENGTH_SHORT
+                      ).show()
+                    }
+                  },
                   onViewOrdersHistory = { navController.navigate(OrderHistoryRoute) }
                 )
               }
