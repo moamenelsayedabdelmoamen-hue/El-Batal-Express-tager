@@ -76,7 +76,7 @@ class MerchantMessagingService : FirebaseMessagingService() {
             ?: data["message"]
             ?: "افتح التطبيق لمتابعة آخر التحديثات."
 
-        val dedupeValue = data["dedupeKey"] ?: data["eventId"] ?: orderId ?: type
+        val dedupeValue = data["dedupeKey"] ?: data["eventId"] ?: data["notificationId"] ?: orderId ?: type
         NotificationHelper.showRemoteEventNotification(
             context = applicationContext,
             type = type,
