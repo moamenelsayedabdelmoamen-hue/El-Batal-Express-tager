@@ -188,11 +188,11 @@ class MerchantMessagingService : FirebaseMessagingService() {
             val cleanUid = uid.trim()
             if (cleanUid.isBlank()) return
             val cachedToken = lastKnownToken
-            isTokenDetachmentInProgress = true
             lastSyncedUid = null
             if (fcmRegistrationHardFailed && cachedToken.isNullOrBlank()) {
                 return
             }
+            isTokenDetachmentInProgress = true
             var resolvedToken = cachedToken
             try {
                 kotlinx.coroutines.withTimeout(5_000L) {
