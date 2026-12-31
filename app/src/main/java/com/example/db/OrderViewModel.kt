@@ -479,6 +479,16 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile
     private var activeListenersUid: String? = null
 
+    /**
+     * Prevents late network callbacks from an outgoing merchant session from mutating
+     * the current screen after logout or account switching.
+     */
+    private fun isCurrentMerchantSession(uid: String): Boolean {
+        if (uid.isBlank() || activeListenersUid?.let { it != uid } == true) return false
+        val user = safeCurrentUser() ?: return false
+        return user.uid == uid && user.isEmailVerified
+    }
+
     @Volatile
     private var latestSubscriptionSnapshot: RawSubscriptionSnapshot = RawSubscriptionSnapshot()
     @Volatile
@@ -1084,6 +1094,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
 
         merchantProfileListener = firestore.collection("merchants").document(uid)
             .addSnapshotListener(MetadataChanges.INCLUDE) { mSnap, mErr ->
+                if (activeListenersUid != uid) return@addSnapshotListener
                 if (mErr != null) {
                     if (mErr.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
                         Log.e("OrderViewModel", "PERMISSION_DENIED reading merchants/$uid: ${mErr.message}")
@@ -1144,6 +1155,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         merchantOrdersListener = firestore.collection("orders")
             .whereEqualTo("merchantId", uid)
             .addSnapshotListener { querySnapshot, error ->
+                if (activeListenersUid != uid) return@addSnapshotListener
                 if (error != null) {
                     Log.w("OrderViewModel", "Error listening to merchantId orders: ${error.message}")
                     if (error.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
@@ -1169,6 +1181,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         ordersListener = firestore.collection("orders")
             .whereEqualTo("userId", uid)
             .addSnapshotListener { querySnapshot, error ->
+                if (activeListenersUid != uid) return@addSnapshotListener
                 if (error != null) {
                     Log.w("OrderViewModel", "Error listening to userId orders: ${error.message}")
                     if (error.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
@@ -2700,6 +2713,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         restaurantSubListener = subscriptionRepository.observeSubscriptionDocument(
             uid = uid,
             onSnapshot = { raw, fromServer ->
+                if (activeListenersUid != uid) return@observeSubscriptionDocument
                 val currentVer = latestSubscriptionSnapshot.subscriptionVersion ?: 0L
                 val incomingVer = raw.subscriptionVersion ?: 0L
                 // Always trust live server snapshots so Admin creations/cancellations without version bumps apply immediately
@@ -2720,6 +2734,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                 recomputeSubscriptionState()
             },
             onError = { error ->
+                if (activeListenersUid != uid) return@observeSubscriptionDocument
                 Log.w("OrderViewModel", "Error listening to subscriptions/$uid: ${error.message}")
                 if (!NetworkHelper.isOnline.value) {
                     hasVerifiedServerSubscriptionOnce = false
@@ -2737,6 +2752,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         merchantSubscriptionsQueryListener = subscriptionRepository.observeMerchantSubscriptionsQuery(
             uid = uid,
             onSnapshots = { docs, fromServer ->
+                if (activeListenersUid != uid) return@observeMerchantSubscriptionsQuery
                 latestQuerySubscriptionSnapshots = docs
                 if (fromServer && NetworkHelper.isOnline.value) {
                     hasVerifiedServerSubscriptionOnce = true
@@ -2746,6 +2762,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                 recomputeSubscriptionState()
             },
             onError = { error ->
+                if (activeListenersUid != uid) return@observeMerchantSubscriptionsQuery
                 Log.w("OrderViewModel", "Error listening to subscriptions query for $uid: ${error.message}")
                 if (error.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
                     merchantSubscriptionsQueryListener?.remove()
@@ -2763,10 +2780,12 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         subscriptionHistoryListener = subscriptionRepository.observeSubscriptionHistory(
             uid = uid,
             onHistory = { archivedHistory ->
+                if (activeListenersUid != uid) return@observeSubscriptionHistory
                 latestArchivedHistoryItems = archivedHistory
                 recomputeSubscriptionState()
             },
             onError = { error ->
+                if (activeListenersUid != uid) return@observeSubscriptionHistory
                 Log.w("OrderViewModel", "Error listening to subscription_history for $uid: ${error.message}")
                 if (error.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
                     subscriptionHistoryPermDenied = true
@@ -2780,9 +2799,11 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         manualRequestsListener = subscriptionRepository.observeManualSubscriptionRequests(
             uid = uid,
             onRequests = { requests ->
+                if (activeListenersUid != uid) return@observeManualSubscriptionRequests
                 handleManualRequestsUpdated(requests)
             },
             onError = { error ->
+                if (activeListenersUid != uid) return@observeManualSubscriptionRequests
                 Log.w("OrderViewModel", "Error listening to manual_subscription_requests for $uid: ${error.message}")
                 if (error.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
                     manualRequestsListener?.remove()
@@ -2796,11 +2817,13 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         merchantPaymentsListener = subscriptionRepository.observeMerchantPayments(
             uid = uid,
             onPayments = { payments ->
+                if (activeListenersUid != uid) return@observeMerchantPayments
                 _isLoadingPayments.value = false
                 _paymentsError.value = null
                 handleMerchantPaymentsUpdated(payments)
             },
             onError = { error ->
+                if (activeListenersUid != uid) return@observeMerchantPayments
                 Log.w("OrderViewModel", "Error listening to payments for $uid: ${error.message}")
                 _isLoadingPayments.value = false
                 _paymentsError.value = "تعذر تحميل سجل المدفوعات (${error.localizedMessage ?: "خطأ في الاتصال"})."
@@ -3008,11 +3031,13 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshPaymentsAndRequestsFromServer(uid: String = safeCurrentUser()?.uid.orEmpty()) {
-        if (uid.isBlank() || !NetworkHelper.isOnline.value) return
+        if (!isCurrentMerchantSession(uid) || !NetworkHelper.isOnline.value) return
         viewModelScope.launch {
+            if (!isCurrentMerchantSession(uid)) return@launch
             _isLoadingPayments.value = true
             _paymentsError.value = null
             val payRes = subscriptionRepository.fetchMerchantPaymentsFromServer(uid)
+            if (!isCurrentMerchantSession(uid)) return@launch
             payRes.onSuccess { list ->
                 handleMerchantPaymentsUpdated(list)
                 _paymentsError.value = null
@@ -3023,16 +3048,22 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             }
             _isLoadingPayments.value = false
 
-            subscriptionRepository.fetchManualSubscriptionRequestsFromServer(uid).onSuccess { reqs ->
+            val requestsResult = subscriptionRepository.fetchManualSubscriptionRequestsFromServer(uid)
+            if (!isCurrentMerchantSession(uid)) return@launch
+            requestsResult.onSuccess { reqs ->
                 handleManualRequestsUpdated(reqs)
             }
 
-            subscriptionRepository.fetchSubscriptionHistoryFromServer(uid).onSuccess { archived ->
+            val historyResult = subscriptionRepository.fetchSubscriptionHistoryFromServer(uid)
+            if (!isCurrentMerchantSession(uid)) return@launch
+            historyResult.onSuccess { archived ->
                 latestArchivedHistoryItems = archived
                 recomputeSubscriptionState()
             }
 
-            subscriptionRepository.fetchSubscriptionPackagesFromServer().onSuccess { pkgs ->
+            val packagesResult = subscriptionRepository.fetchSubscriptionPackagesFromServer()
+            if (!isCurrentMerchantSession(uid)) return@launch
+            packagesResult.onSuccess { pkgs ->
                 _isLoadingPackages.value = false
                 _packagesError.value = null
                 latestCollectionPackages = pkgs
@@ -3057,13 +3088,14 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             uid = uid,
             forceManual = forceManual
         ) { targetUid ->
-            if (!NetworkHelper.isOnline.value) return@launchOrCoalesce
+            if (!isCurrentMerchantSession(targetUid) || !NetworkHelper.isOnline.value) return@launchOrCoalesce
             if (!hasVerifiedServerSubscriptionOnce) {
                 isInitialSubscriptionCheckInProgress = true
                 recomputeSubscriptionState()
             }
             try {
                 val result = subscriptionRepository.fetchAuthoritativeSubscription(targetUid)
+                if (!isCurrentMerchantSession(targetUid)) return@launchOrCoalesce
                 if (result.subscriptionSnapshot != null) {
                     // Authoritative Source.SERVER result always replaces potentially stale state
                     latestSubscriptionSnapshot = result.subscriptionSnapshot
@@ -3105,6 +3137,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
+                if (!isCurrentMerchantSession(targetUid)) return@launchOrCoalesce
                 val detail = inspectSubscriptionVerificationError(e)
                 Log.e(
                     "OrderViewModel",
