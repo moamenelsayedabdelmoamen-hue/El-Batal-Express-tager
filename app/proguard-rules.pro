@@ -12,10 +12,9 @@
 #   public *;
 #}
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Keep source file and line numbers for readable production stack traces
+# (deobfuscated with the uploaded mapping.txt in Google Play Console).
+-keepattributes SourceFile,LineNumberTable
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Hide original source file names while preserving line numbers.
+-renamesourcefileattribute SourceFile

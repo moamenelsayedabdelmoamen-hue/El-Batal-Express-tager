@@ -179,7 +179,7 @@ class MainActivity : ComponentActivity() {
         }
         var remoteConfigSnapshot by remember { mutableStateOf(MerchantRemoteConfigSnapshot()) }
         DisposableEffect(Unit) {
-          val registration = MerchantRemoteConfig.start(this@MainActivity) { snapshot ->
+          val registration = MerchantRemoteConfig.start(this@MainActivity.applicationContext) { snapshot ->
             remoteConfigSnapshot = snapshot
           }
           onDispose { registration.remove() }

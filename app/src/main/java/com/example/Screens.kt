@@ -320,7 +320,7 @@ fun LoginScreen(onLoginSuccess: (com.example.auth.MerchantAccount) -> Unit, onRe
                         return@performLogin
                     }
                     val trimmedEmail = email.trim().lowercase()
-                    val rawPassword = password.trim()
+                    val rawPassword = password
                     if (trimmedEmail.isEmpty()) {
                         val msg = "يرجى إدخال البريد الإلكتروني"
                         errorMessageText = msg
@@ -339,7 +339,7 @@ fun LoginScreen(onLoginSuccess: (com.example.auth.MerchantAccount) -> Unit, onRe
                         scope.launch {
                             Log.d("FirebaseAuth", "بدء عملية تسجيل الدخول...")
                             try {
-                                when (val authRes = MerchantAuthManager.signInWithEmail(context, trimmedEmail, rawPassword)) {
+                                when (val authRes = MerchantAuthManager.signInWithEmail(context, email, rawPassword)) {
                                     is MerchantSignInResult.Success -> {
                                         sharedPreferences.edit().apply {
                                             putBoolean("remember_me", rememberMe)
@@ -650,7 +650,7 @@ fun LoginScreen(onLoginSuccess: (com.example.auth.MerchantAccount) -> Unit, onRe
                     OutlinedButton(
                         onClick = {
                             val trimmedEmail = email.trim().lowercase()
-                            val rawPassword = password.trim()
+                            val rawPassword = password
                             if (trimmedEmail.isEmpty() || rawPassword.isEmpty()) {
                                 verificationDialogStatus = "يرجى إدخال البريد الإلكتروني وكلمة المرور أولاً"
                                 return@OutlinedButton
@@ -693,7 +693,7 @@ fun LoginScreen(onLoginSuccess: (com.example.auth.MerchantAccount) -> Unit, onRe
                 Button(
                     onClick = {
                         val trimmedEmail = email.trim().lowercase()
-                        val rawPassword = password.trim()
+                        val rawPassword = password
                         if (trimmedEmail.isEmpty() || rawPassword.isEmpty()) {
                             verificationDialogStatus = "يرجى كتابة البريد الإلكتروني وكلمة المرور للتحقق"
                             return@Button

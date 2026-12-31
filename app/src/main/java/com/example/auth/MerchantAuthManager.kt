@@ -2,6 +2,7 @@ package com.example.auth
 
 import android.app.Activity
 import android.content.Context
+import android.content.res.Resources
 import android.util.Log
 import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
@@ -19,7 +20,9 @@ import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.auth
+import com.google.firebase.FirebaseException
 import com.google.firebase.FirebaseNetworkException
+import com.google.firebase.FirebaseTooManyRequestsException
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
@@ -123,6 +126,7 @@ interface MerchantAuthBackend {
     suspend fun sendEmailVerificationToCurrentUser()
     suspend fun deleteCurrentUser() {}
     suspend fun signOut(context: Context)
+    fun authConfigDiagnostics(): String = "backend=custom"
 
     /**
      * Exclusively reads `merchants/{uid}`. Never reads `captains`, `restaurants`, or `users`.
@@ -170,6 +174,13 @@ object FirebaseMerchantAuthBackend : MerchantAuthBackend {
         val result = Firebase.auth.createUserWithEmailAndPassword(email, password).await()
         val user = result.user ?: throw IllegalStateException("تعذر إنشاء حساب المصادقة في Firebase Auth")
         return user.toSnapshot()
+    }
+
+    override fun authConfigDiagnostics(): String = try {
+        val app = FirebaseAuth.getInstance().app
+        "app=${app.name}, projectId=${app.options.projectId ?: "null"}, appId=${app.options.applicationId}"
+    } catch (e: Exception) {
+        "unavailable(${e::class.java.simpleName})"
     }
 
     override suspend fun signInWithEmailAndPassword(email: String, password: String): AuthUserSnapshot {
@@ -325,6 +336,10 @@ object MerchantAuthManager {
     private const val TAG = "MerchantAuth"
     const val COLLECTION_MERCHANTS = "merchants"
     const val ACCOUNT_TYPE_MERCHANT = "merchant"
+    private const val RATE_LIMIT_COOLDOWN_MS = 60_000L
+
+    @Volatile
+    private var rateLimitUntilEpochMs: Long = 0L
 
     val MERCHANT_CATEGORIES = listOf(
         "مطعم",
@@ -341,6 +356,7 @@ object MerchantAuthManager {
 
     fun resetToDefaultBackend() {
         backend = FirebaseMerchantAuthBackend
+        rateLimitUntilEpochMs = 0L
     }
 
     fun getFirestore(context: Context): FirebaseFirestore {
@@ -462,14 +478,14 @@ object MerchantAuthManager {
     ): Result<Unit> {
         return try {
             var current = backend.currentUser()
-            if (current == null && !email.isNullOrBlank() && !password.isNullOrBlank()) {
-                current = backend.signInWithEmailAndPassword(email.trim().lowercase(), password.trim())
+            if (current == null && !email.isNullOrBlank() && !password.isNullOrEmpty()) {
+                current = backend.signInWithEmailAndPassword(email.trim().lowercase(), password)
             }
             if (current == null) {
                 return Result.failure(IllegalStateException("يرجى إدخال البريد الإلكتروني وكلمة المرور لإعادة إرسال رابط التفعيل"))
             }
             backend.sendEmailVerificationToCurrentUser()
-            if (!email.isNullOrBlank() && !password.isNullOrBlank() && !current.isEmailVerified) {
+            if (!email.isNullOrBlank() && !password.isNullOrEmpty() && !current.isEmailVerified) {
                 // Keep unverified user signed out after explicit login-dialog resend
                 backend.signOut(context)
             }
@@ -489,8 +505,8 @@ object MerchantAuthManager {
         password: String? = null
     ): MerchantSignInResult {
         return try {
-            if (backend.currentUser() == null && !email.isNullOrBlank() && !password.isNullOrBlank()) {
-                backend.signInWithEmailAndPassword(email.trim().lowercase(), password.trim())
+            if (backend.currentUser() == null && !email.isNullOrBlank() && !password.isNullOrEmpty()) {
+                backend.signInWithEmailAndPassword(email.trim().lowercase(), password)
             }
             val reloaded = backend.reloadCurrentUser()
                 ?: return MerchantSignInResult.Error("لا توجد جلسة مستخدم نشطة. يرجى تسجيل الدخول بالبريد وكلمة المرور أولاً.")
@@ -521,17 +537,12 @@ object MerchantAuthManager {
         context: Context,
         activity: Activity
     ): MerchantSignInResult {
-        val clientIdResourceId = context.resources.getIdentifier(
-            "default_web_client_id",
-            "string",
-            context.packageName
-        )
-        if (clientIdResourceId == 0) {
-            Log.e(TAG, "default_web_client_id missing; check app/google-services.json")
-            return MerchantSignInResult.Error("إعدادات Google Sign-In غير مكتملة. يرجى تحديث إعدادات Firebase.")
-        }
-        val clientId = context.getString(clientIdResourceId).takeIf { it.isNotBlank() }
-            ?: return MerchantSignInResult.Error("إعدادات Google Sign-In غير مكتملة. يرجى تحديث إعدادات Firebase.")
+        val clientId = try {
+            context.getString(R.string.default_web_client_id).takeIf { it.isNotBlank() }
+        } catch (e: Resources.NotFoundException) {
+            Log.e(TAG, "default_web_client_id missing; check app/google-services.json", e)
+            null
+        } ?: return MerchantSignInResult.Error("إعدادات Google Sign-In غير مكتملة. يرجى تحديث إعدادات Firebase.")
 
         val credentialManager = CredentialManager.create(context)
         val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
@@ -581,10 +592,49 @@ object MerchantAuthManager {
             return MerchantSignInResult.Error("يرجى إدخال كلمة المرور")
         }
 
+        val nowMs = System.currentTimeMillis()
+        val blockedUntil = rateLimitUntilEpochMs
+        if (nowMs < blockedUntil) {
+            val remainingSeconds = ((blockedUntil - nowMs) + 999L) / 1_000L
+            return MerchantSignInResult.Error(
+                "تم إيقاف محاولات تسجيل الدخول مؤقتاً بسبب تكرار المحاولات. يرجى الانتظار $remainingSeconds ثانية ثم المحاولة مجدداً."
+            )
+        }
+
         val authUser: AuthUserSnapshot = try {
-            backend.signInWithEmailAndPassword(cleanInputEmail, cleanInputPassword)
+            backend.signInWithEmailAndPassword(cleanInputEmail, cleanInputPassword).also {
+                rateLimitUntilEpochMs = 0L
+            }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
-            Log.e(TAG, "Sign-in failed for $cleanInputEmail: ${e.message}", e)
+            val unwrappedAuth = (e as? FirebaseAuthException) ?: (e.cause as? FirebaseAuthException)
+            val authCode = unwrappedAuth?.errorCode
+            val isTooManyRequests = e is FirebaseTooManyRequestsException ||
+                e.cause is FirebaseTooManyRequestsException ||
+                authCode in listOf("ERROR_TOO_MANY_REQUESTS", "auth/too-many-requests")
+            val isCredentialRejection = authCode in listOf(
+                "ERROR_WRONG_PASSWORD", "auth/wrong-password",
+                "ERROR_INVALID_CREDENTIAL", "auth/invalid-credential",
+                "ERROR_USER_NOT_FOUND", "auth/user-not-found",
+                "ERROR_INVALID_EMAIL", "auth/invalid-email"
+            )
+            val diagnostics = buildSafeSignInDiagnostics(
+                stage = "firebase_auth_sign_in",
+                error = e,
+                rawEmail = rawEmail,
+                cleanEmail = cleanInputEmail,
+                rawPassword = cleanInputPassword
+            )
+
+            if (isTooManyRequests) {
+                rateLimitUntilEpochMs = System.currentTimeMillis() + RATE_LIMIT_COOLDOWN_MS
+                safeLogW("Sign-in temporarily rate-limited [$diagnostics]")
+            } else if (isCredentialRejection) {
+                safeLogW("Sign-in rejected [$diagnostics]")
+            } else {
+                safeLogE("Sign-in failed [$diagnostics]", e)
+            }
             return MerchantSignInResult.Error(mapSignInErrorToArabic(e))
         }
 
@@ -943,30 +993,110 @@ object MerchantAuthManager {
         runCatching { Log.e(TAG, msg, tr) }
     }
 
-    private fun mapSignInErrorToArabic(error: Throwable): String {
-        if (error is FirebaseAuthException) {
-            return when (error.errorCode) {
-                "ERROR_WRONG_PASSWORD", "auth/wrong-password", "ERROR_INVALID_CREDENTIAL", "auth/invalid-credential" ->
-                    "البريد الإلكتروني أو كلمة المرور غير صحيحة"
+    internal fun buildSafeSignInDiagnostics(
+        stage: String,
+        error: Throwable,
+        rawEmail: String,
+        cleanEmail: String,
+        rawPassword: String
+    ): String {
+        val unwrappedAuth = (error as? FirebaseAuthException) ?: (error.cause as? FirebaseAuthException)
+        val authCode = unwrappedAuth?.errorCode ?: "none"
+        val causeClass = error.cause?.takeIf { it !== error }?.let { it::class.java.name } ?: "none"
+        val rawResponse = (unwrappedAuth?.message ?: error.message).orEmpty()
+        val trimmedPassword = rawPassword.trim()
+        val sanitizedResponse = rawResponse
+            .let { msg ->
+                var out = msg
+                if (rawPassword.isNotEmpty()) out = out.replace(rawPassword, "[REDACTED]")
+                if (trimmedPassword.isNotEmpty() && trimmedPassword != rawPassword) {
+                    out = out.replace(trimmedPassword, "[REDACTED]")
+                }
+                out
+            }
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .take(240)
+            .ifBlank { "none" }
+        val emailEdgeWhitespace = rawEmail != rawEmail.trim()
+        val emailHadUppercase = rawEmail != rawEmail.lowercase()
+        val passwordEdgeWhitespace = rawPassword != rawPassword.trim()
+        return "stage=$stage, " +
+            "exception=${error::class.java.name}, " +
+            "cause=$causeClass, " +
+            "errorCode=$authCode, " +
+            "email=$cleanEmail, " +
+            "emailEdgeWhitespace=$emailEdgeWhitespace, " +
+            "emailHadUppercase=$emailHadUppercase, " +
+            "passwordLength=${rawPassword.length}, " +
+            "passwordEdgeWhitespace=$passwordEdgeWhitespace, " +
+            "firebase={${backend.authConfigDiagnostics()}}, " +
+            "response=\"$sanitizedResponse\""
+    }
+
+    internal fun mapSignInErrorToArabic(error: Throwable): String {
+        val unwrapped = when {
+            error is FirebaseAuthException -> error
+            error.cause is FirebaseAuthException -> error.cause as FirebaseAuthException
+            else -> error
+        }
+
+        if (unwrapped is FirebaseAuthException) {
+            val code = unwrapped.errorCode
+            return when (code) {
+                "ERROR_WRONG_PASSWORD", "auth/wrong-password" ->
+                    "كلمة المرور غير صحيحة ($code)"
+                "ERROR_INVALID_CREDENTIAL", "auth/invalid-credential" ->
+                    "رفض Firebase بيانات الدخول ($code): قد تكون كلمة المرور غير صحيحة، أو الحساب غير موجود في مشروع el-batal-express-956ae، أو تم إنشاؤه بطريقة دخول أخرى."
                 "ERROR_USER_NOT_FOUND", "auth/user-not-found" ->
-                    "هذا الحساب غير مسجل"
+                    "هذا الحساب غير مسجل ($code)"
                 "ERROR_INVALID_EMAIL", "auth/invalid-email" ->
-                    "صيغة البريد الإلكتروني غير صحيحة"
+                    "صيغة البريد الإلكتروني غير صحيحة ($code)"
                 "ERROR_USER_DISABLED", "auth/user-disabled" ->
-                    "تم تعطيل هذا الحساب"
+                    "تم تعطيل هذا الحساب ($code)"
                 "ERROR_TOO_MANY_REQUESTS", "auth/too-many-requests" ->
-                    "تم إجراء محاولات كثيرة، يرجى الانتظار والمحاولة لاحقاً"
+                    "تم إجراء محاولات كثيرة، يرجى الانتظار والمحاولة لاحقاً ($code)"
                 "ERROR_NETWORK_REQUEST_FAILED", "auth/network-request-failed" ->
-                    "تعذر الاتصال بالإنترنت، يرجى التحقق من الشبكة"
-                else -> "تعذر تسجيل الدخول: ${error.localizedMessage ?: error.message}"
+                    "تعذر الاتصال بالإنترنت، يرجى التحقق من الشبكة ($code)"
+                "ERROR_OPERATION_NOT_ALLOWED", "auth/operation-not-allowed" ->
+                    "طريقة تسجيل الدخول بالبريد وكلمة المرور غير مفعّلة في إعدادات Firebase ($code)"
+                "ERROR_APP_NOT_AUTHORIZED", "auth/app-not-authorized" ->
+                    "هذا التطبيق غير مصرّح له بالوصول إلى Firebase Auth ($code)"
+                "ERROR_INVALID_API_KEY", "auth/invalid-api-key" ->
+                    "مفتاح Firebase API غير صالح في إعدادات التطبيق ($code)"
+                else -> "تعذر تسجيل الدخول [$code]: ${unwrapped.localizedMessage ?: unwrapped.message ?: "خطأ غير معروف"}"
             }
         }
-        val msg = error.message.orEmpty()
-        return if (msg.contains("timeout", ignoreCase = true) || msg.contains("network", ignoreCase = true)) {
-            "تعذر الاتصال بالخادم، يرجى التحقق من اتصال الإنترنت"
-        } else {
-            "لا يمكن تسجيل الدخول: البريد الإلكتروني أو كلمة المرور غير صحيحة، أو أن الحساب غير مسجل"
+
+        if (error is FirebaseTooManyRequestsException || error.cause is FirebaseTooManyRequestsException) {
+            return "تم إجراء محاولات كثيرة أو تم حظر الطلب مؤقتاً من الخادم، يرجى الانتظار والمحاولة لاحقاً"
         }
+
+        if (error is TimeoutCancellationException || error is FirebaseNetworkException || error.cause is FirebaseNetworkException) {
+            return "تعذر الاتصال بالخادم، يرجى التحقق من اتصال الإنترنت والمحاولة مرة أخرى"
+        }
+
+        val rawMsg = (error.localizedMessage ?: error.message).orEmpty().trim()
+        val lowerMsg = rawMsg.lowercase()
+
+        if (lowerMsg.contains("timeout") || lowerMsg.contains("network") || lowerMsg.contains("unable to resolve host")) {
+            return "تعذر الاتصال بالخادم، يرجى التحقق من اتصال الإنترنت"
+        }
+
+        if (error is FirebaseException || error.cause is FirebaseException) {
+            val isVerificationIssue = lowerMsg.contains("app check") ||
+                lowerMsg.contains("appcheck") ||
+                lowerMsg.contains("attest") ||
+                lowerMsg.contains("integrity") ||
+                lowerMsg.contains("recaptcha")
+            return if (isVerificationIssue) {
+                "تعذر التحقق الأمني من التطبيق (App Check / reCAPTCHA): ${rawMsg.ifBlank { error::class.java.simpleName }}"
+            } else {
+                "تعذر تسجيل الدخول بسبب خطأ من Firebase (${error::class.java.simpleName}): ${rawMsg.ifBlank { "خطأ غير معروف" }}"
+            }
+        }
+
+        return "تعذر إكمال تسجيل الدخول (${error::class.java.simpleName}): ${rawMsg.ifBlank { "خطأ غير معروف" }}"
     }
 
     private fun mapAuthExceptionToArabic(error: Throwable): String {

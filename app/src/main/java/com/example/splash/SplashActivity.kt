@@ -197,7 +197,13 @@ class SplashActivity : ComponentActivity() {
             if (exoPlayer == null && playerView != null) {
                 initializeAndStartPlayer()
             } else {
-                exoPlayer?.playWhenReady = true
+                exoPlayer?.let { player ->
+                    try {
+                        player.playWhenReady = true
+                    } catch (e: IllegalStateException) {
+                        Log.w(TAG, "Unable to set playWhenReady in onStart: ${e.message}")
+                    }
+                }
             }
         }
     }
@@ -206,30 +212,52 @@ class SplashActivity : ComponentActivity() {
         super.onResume()
         if (!hasNavigated.get()) {
             exoPlayer?.let { player ->
-                if (player.playbackState == Player.STATE_ENDED) {
-                    completeIntroAndNavigate(withFade = true)
-                } else {
-                    player.play()
+                try {
+                    if (player.playbackState == Player.STATE_ENDED) {
+                        completeIntroAndNavigate(withFade = true)
+                    } else {
+                        player.play()
+                    }
+                } catch (e: IllegalStateException) {
+                    Log.w(TAG, "Unable to resume ExoPlayer in onResume: ${e.message}")
+                    completeIntroAndNavigate(withFade = false)
                 }
             }
         }
     }
 
     override fun onPause() {
-        exoPlayer?.let { player ->
-            val pos = player.currentPosition.coerceAtLeast(0L)
-            playbackPositionMs = pos
-            if (!SplashSessionState.hasCompletedIntroInSession) {
-                SplashSessionState.lastPlaybackPositionMs = pos
-            }
-            player.pause()
-        }
+        pauseAndSavePlayerPosition("onPause")
         super.onPause()
+    }
+
+    override fun onStop() {
+        pauseAndSavePlayerPosition("onStop")
+        super.onStop()
+    }
+
+    private fun pauseAndSavePlayerPosition(source: String) {
+        exoPlayer?.let { player ->
+            try {
+                val pos = player.currentPosition.coerceAtLeast(0L)
+                playbackPositionMs = pos
+                if (!SplashSessionState.hasCompletedIntroInSession) {
+                    SplashSessionState.lastPlaybackPositionMs = pos
+                }
+                player.pause()
+            } catch (e: IllegalStateException) {
+                Log.w(TAG, "Unable to pause ExoPlayer cleanly in $source: ${e.message}")
+            }
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         exoPlayer?.let { player ->
-            playbackPositionMs = player.currentPosition.coerceAtLeast(0L)
+            try {
+                playbackPositionMs = player.currentPosition.coerceAtLeast(0L)
+            } catch (e: IllegalStateException) {
+                Log.w(TAG, "Unable to read ExoPlayer position in onSaveInstanceState: ${e.message}")
+            }
         }
         outState.putLong(KEY_PLAYBACK_POSITION, playbackPositionMs)
         outState.putBoolean(KEY_HAS_NAVIGATED, hasNavigated.get())

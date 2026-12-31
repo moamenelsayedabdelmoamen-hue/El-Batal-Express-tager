@@ -2,12 +2,15 @@ package com.example.remoteconfig
 
 import android.content.Context
 import android.util.Log
+import com.google.firebase.FirebaseException
 import com.google.firebase.remoteconfig.ConfigUpdate
 import com.google.firebase.remoteconfig.ConfigUpdateListener
 import com.google.firebase.remoteconfig.ConfigUpdateListenerRegistration
 import com.google.firebase.remoteconfig.FirebaseRemoteConfig
 import com.google.firebase.remoteconfig.FirebaseRemoteConfigException
 import com.google.firebase.remoteconfig.FirebaseRemoteConfigSettings
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Centralized client-side access to the merchant app's Firebase Remote Config controls.
@@ -45,40 +48,141 @@ object MerchantRemoteConfig {
         context: Context,
         onUpdated: (MerchantRemoteConfigSnapshot) -> Unit
     ): ConfigUpdateListenerRegistration {
-        val remoteConfig = FirebaseRemoteConfig.getInstance()
+        val appContext = context.applicationContext ?: context
+        val removed = AtomicBoolean(false)
+        val activeRegistration = AtomicReference<ConfigUpdateListenerRegistration?>(null)
+
+        val safeHandle = ConfigUpdateListenerRegistration {
+            removed.set(true)
+            val reg = activeRegistration.getAndSet(null)
+            if (reg != null) {
+                safelyExecute("remove config update listener") {
+                    reg.remove()
+                }
+            }
+        }
+
+        val remoteConfig = try {
+            FirebaseRemoteConfig.getInstance()
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "Remote Config unavailable; using safe defaults.", e)
+            return safeHandle
+        } catch (e: IllegalArgumentException) {
+            Log.w(TAG, "Remote Config configuration invalid; using safe defaults.", e)
+            return safeHandle
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Remote Config access denied; using safe defaults.", e)
+            return safeHandle
+        } catch (e: FirebaseException) {
+            Log.w(TAG, "Remote Config initialization failed; using safe defaults.", e)
+            return safeHandle
+        }
+
         val settings = FirebaseRemoteConfigSettings.Builder()
             .setMinimumFetchIntervalInSeconds(FETCH_INTERVAL_SECONDS)
             .build()
 
-        val registration = remoteConfig.addOnConfigUpdateListener(object : ConfigUpdateListener {
-            override fun onUpdate(configUpdate: ConfigUpdate) {
-                remoteConfig.activate().addOnCompleteListener { task ->
-                    if (!task.isSuccessful) {
-                        Log.w(TAG, "Could not activate real-time Remote Config update", task.exception)
+        // Order: setDefaultsAsync -> setConfigSettingsAsync -> addOnConfigUpdateListener -> fetchAndActivate
+        safelyExecute("setDefaultsAsync") {
+            remoteConfig.setDefaultsAsync(defaults)
+                .addOnCompleteListener { defaultsTask ->
+                    if (removed.get()) return@addOnCompleteListener
+                    if (!defaultsTask.isSuccessful) {
+                        Log.w(TAG, "Remote Config setDefaultsAsync failed; continuing safely.", defaultsTask.exception)
                     }
-                    onUpdated(readSnapshot(context, remoteConfig))
-                }
-            }
 
-            override fun onError(error: FirebaseRemoteConfigException) {
-                Log.w(TAG, "Real-time Remote Config listener error: ${error.message}", error)
-            }
-        })
-
-        remoteConfig.setDefaultsAsync(defaults)
-            .addOnCompleteListener {
-                remoteConfig.setConfigSettingsAsync(settings)
-                    .addOnCompleteListener {
-                        remoteConfig.fetchAndActivate()
-                            .addOnCompleteListener { task ->
-                                if (!task.isSuccessful) {
-                                    Log.w(TAG, "Remote Config fetch failed; using cached/default values", task.exception)
+                    safelyExecute("setConfigSettingsAsync") {
+                        remoteConfig.setConfigSettingsAsync(settings)
+                            .addOnCompleteListener { settingsTask ->
+                                if (removed.get()) return@addOnCompleteListener
+                                if (!settingsTask.isSuccessful) {
+                                    Log.w(TAG, "Remote Config setConfigSettingsAsync failed; continuing safely.", settingsTask.exception)
                                 }
-                                onUpdated(readSnapshot(context, remoteConfig))
+
+                                safelyExecute("addOnConfigUpdateListener") {
+                                    val reg = remoteConfig.addOnConfigUpdateListener(object : ConfigUpdateListener {
+                                        override fun onUpdate(configUpdate: ConfigUpdate) {
+                                            if (removed.get()) return
+                                            safelyExecute("activate real-time update") {
+                                                remoteConfig.activate().addOnCompleteListener { activateTask ->
+                                                    if (removed.get()) return@addOnCompleteListener
+                                                    if (!activateTask.isSuccessful) {
+                                                        Log.w(TAG, "Could not activate real-time Remote Config update", activateTask.exception)
+                                                    }
+                                                    readSnapshotSafely(appContext, remoteConfig)?.let(onUpdated)
+                                                }
+                                            }
+                                        }
+
+                                        override fun onError(error: FirebaseRemoteConfigException) {
+                                            Log.w(TAG, "Real-time Remote Config listener error: ${error.message}", error)
+                                        }
+                                    })
+                                    if (removed.get()) {
+                                        safelyExecute("remove disposed config update listener") {
+                                            reg.remove()
+                                        }
+                                    } else {
+                                        activeRegistration.set(reg)
+                                    }
+                                }
+
+                                safelyExecute("fetchAndActivate") {
+                                    remoteConfig.fetchAndActivate()
+                                        .addOnCompleteListener { fetchTask ->
+                                            if (removed.get()) return@addOnCompleteListener
+                                            if (!fetchTask.isSuccessful) {
+                                                Log.w(TAG, "Remote Config fetch failed; using cached/default values", fetchTask.exception)
+                                            }
+                                            readSnapshotSafely(appContext, remoteConfig)?.let(onUpdated)
+                                        }
+                                }
                             }
                     }
-            }
-        return registration
+                }
+        }
+
+        return safeHandle
+    }
+
+    private fun readSnapshotSafely(
+        appContext: Context,
+        remoteConfig: FirebaseRemoteConfig
+    ): MerchantRemoteConfigSnapshot? {
+        return try {
+            readSnapshot(appContext, remoteConfig)
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "Failed to read Remote Config snapshot; keeping safe defaults.", e)
+            null
+        } catch (e: IllegalArgumentException) {
+            Log.w(TAG, "Invalid Remote Config snapshot value; keeping safe defaults.", e)
+            null
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Security error reading Remote Config snapshot; keeping safe defaults.", e)
+            null
+        } catch (e: FirebaseRemoteConfigException) {
+            Log.w(TAG, "Remote Config error reading snapshot; keeping safe defaults.", e)
+            null
+        } catch (e: FirebaseException) {
+            Log.w(TAG, "Firebase error reading Remote Config snapshot; keeping safe defaults.", e)
+            null
+        }
+    }
+
+    private inline fun safelyExecute(action: String, block: () -> Unit) {
+        try {
+            block()
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "Remote Config $action failed (IllegalStateException)", e)
+        } catch (e: IllegalArgumentException) {
+            Log.w(TAG, "Remote Config $action failed (IllegalArgumentException)", e)
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Remote Config $action failed (SecurityException)", e)
+        } catch (e: FirebaseRemoteConfigException) {
+            Log.w(TAG, "Remote Config $action failed (FirebaseRemoteConfigException)", e)
+        } catch (e: FirebaseException) {
+            Log.w(TAG, "Remote Config $action failed (FirebaseException)", e)
+        }
     }
 
     private fun readSnapshot(

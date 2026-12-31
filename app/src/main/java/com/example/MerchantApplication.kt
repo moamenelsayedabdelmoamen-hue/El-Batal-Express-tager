@@ -1,6 +1,7 @@
 package com.example
 
 import android.app.Application
+import android.util.Log
 import com.google.firebase.FirebaseApp
 
 /**
@@ -9,10 +10,34 @@ import com.google.firebase.FirebaseApp
  * in that case so tests that do not configure Firebase can still run.
  */
 class MerchantApplication : Application() {
+    companion object {
+        private const val TAG = "MerchantApplication"
+
+        @Volatile
+        var isAppCheckInstalled: Boolean = false
+            private set
+    }
+
     override fun onCreate() {
         super.onCreate()
-        if (FirebaseApp.getApps(this).isNotEmpty()) {
-            MerchantAppCheckInstaller.install()
+        val firebaseApp = FirebaseApp.getApps(this).firstOrNull()
+            ?: try {
+                FirebaseApp.initializeApp(this)
+            } catch (e: IllegalStateException) {
+                Log.e(TAG, "FirebaseApp initialization failed (IllegalStateException)", e)
+                null
+            } catch (e: IllegalArgumentException) {
+                Log.e(TAG, "FirebaseApp initialization failed (IllegalArgumentException)", e)
+                null
+            }
+
+        if (firebaseApp == null) {
+            isAppCheckInstalled = false
+            Log.w(TAG, "FirebaseApp is not initialized; skipping App Check installation.")
+            return
         }
+
+        isAppCheckInstalled = MerchantAppCheckInstaller.install(firebaseApp)
     }
 }
+

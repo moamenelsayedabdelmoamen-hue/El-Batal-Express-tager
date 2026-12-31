@@ -9,6 +9,7 @@ import com.example.auth.MerchantDocSnapshot
 import com.example.auth.MerchantRegistrationRequest
 import com.example.auth.MerchantRegistrationResult
 import com.example.auth.MerchantSignInResult
+import com.google.firebase.auth.FirebaseAuthException
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -338,6 +339,64 @@ class MerchantAuthIsolationTest {
         )
         assertTrue(mismatchedTypeRes is MerchantSignInResult.NotRegistered)
         assertNull(fakeBackend.currentAuthUser)
+    }
+
+    @Test
+    fun `8_invalid_credential_message_explains_possible_causes_and_logs_safely`() {
+        val secretPassword = "MySecretPass!99 "
+        val authEx = FirebaseAuthException(
+            "ERROR_INVALID_CREDENTIAL",
+            "The supplied auth credential is incorrect, malformed or has expired. echoed=$secretPassword"
+        )
+
+        val message = MerchantAuthManager.mapSignInErrorToArabic(authEx)
+        assertTrue(message.contains("ERROR_INVALID_CREDENTIAL"))
+        assertTrue(message.contains("el-batal-express-956ae"))
+        assertTrue(message.contains("بطريقة دخول أخرى"))
+
+        val diagnostics = MerchantAuthManager.buildSafeSignInDiagnostics(
+            stage = "firebase_auth_sign_in",
+            error = authEx,
+            rawEmail = "  ElBatal@DrMail.in ",
+            cleanEmail = "elbatal@drmail.in",
+            rawPassword = secretPassword
+        )
+        assertTrue(diagnostics.contains("stage=firebase_auth_sign_in"))
+        assertTrue(diagnostics.contains("exception=${FirebaseAuthException::class.java.name}"))
+        assertTrue(diagnostics.contains("errorCode=ERROR_INVALID_CREDENTIAL"))
+        assertTrue(diagnostics.contains("emailEdgeWhitespace=true"))
+        assertTrue(diagnostics.contains("emailHadUppercase=true"))
+        assertTrue(diagnostics.contains("passwordLength=${secretPassword.length}"))
+        assertTrue(diagnostics.contains("passwordEdgeWhitespace=true"))
+        assertTrue(diagnostics.contains("[REDACTED]"))
+        assertFalse(diagnostics.contains(secretPassword))
+    }
+
+    @Test
+    fun `9_sign_in_preserves_password_whitespace_while_normalizing_email`() = runBlocking {
+        val uid = "merchant-space-pass"
+        val exactPassword = " PassWithSpace123 "
+        fakeBackend.seedAuthUser(
+            uid = uid,
+            email = "space@merchant.com",
+            password = exactPassword,
+            isVerified = true
+        )
+        fakeBackend.merchantsCollection[uid] = mutableMapOf(
+            "uid" to uid,
+            "name" to "متجر الاختبار",
+            "email" to "space@merchant.com",
+            "accountType" to "merchant",
+            "status" to "approved",
+            "isApproved" to true
+        )
+
+        val res = MerchantAuthManager.signInWithEmail(
+            context = context,
+            rawEmail = "  Space@Merchant.com ",
+            rawPassword = exactPassword
+        )
+        assertTrue(res is MerchantSignInResult.Success)
     }
 
     /**
