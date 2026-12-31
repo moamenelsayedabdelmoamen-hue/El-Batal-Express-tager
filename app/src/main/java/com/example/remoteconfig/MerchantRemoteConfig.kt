@@ -2,7 +2,11 @@ package com.example.remoteconfig
 
 import android.content.Context
 import android.util.Log
+import com.google.firebase.remoteconfig.ConfigUpdate
+import com.google.firebase.remoteconfig.ConfigUpdateListener
+import com.google.firebase.remoteconfig.ConfigUpdateListenerRegistration
 import com.google.firebase.remoteconfig.FirebaseRemoteConfig
+import com.google.firebase.remoteconfig.FirebaseRemoteConfigException
 import com.google.firebase.remoteconfig.FirebaseRemoteConfigSettings
 
 /**
@@ -37,11 +41,29 @@ object MerchantRemoteConfig {
         "app_update_url" to ""
     )
 
-    fun fetchAndActivate(context: Context, onUpdated: (MerchantRemoteConfigSnapshot) -> Unit) {
+    fun start(
+        context: Context,
+        onUpdated: (MerchantRemoteConfigSnapshot) -> Unit
+    ): ConfigUpdateListenerRegistration {
         val remoteConfig = FirebaseRemoteConfig.getInstance()
         val settings = FirebaseRemoteConfigSettings.Builder()
             .setMinimumFetchIntervalInSeconds(FETCH_INTERVAL_SECONDS)
             .build()
+
+        val registration = remoteConfig.addOnConfigUpdateListener(object : ConfigUpdateListener {
+            override fun onUpdate(configUpdate: ConfigUpdate) {
+                remoteConfig.activate().addOnCompleteListener { task ->
+                    if (!task.isSuccessful) {
+                        Log.w(TAG, "Could not activate real-time Remote Config update", task.exception)
+                    }
+                    onUpdated(readSnapshot(context, remoteConfig))
+                }
+            }
+
+            override fun onError(error: FirebaseRemoteConfigException) {
+                Log.w(TAG, "Real-time Remote Config listener error: ${error.message}", error)
+            }
+        })
 
         remoteConfig.setDefaultsAsync(defaults)
             .addOnCompleteListener {
@@ -56,6 +78,7 @@ object MerchantRemoteConfig {
                             }
                     }
             }
+        return registration
     }
 
     private fun readSnapshot(
