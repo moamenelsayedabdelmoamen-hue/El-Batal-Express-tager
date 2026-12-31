@@ -2211,7 +2211,9 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
 
         // 3. Scoped queries restricted to current merchant UID (compliant with Firestore rules)
         val uid = Firebase.auth.currentUser?.uid ?: return null
-        val ownerFields = listOf("restaurantId", "merchantId", "userId")
+        // Keep fallback reads aligned with the merchant list-query fields explicitly allowed by firestore.rules.
+        // restaurantId-only queries are denied by the current rules and add a guaranteed failed network read.
+        val ownerFields = listOf("merchantId", "userId")
         for (field in ownerFields) {
             try {
                 val snap = firestore.collection("orders")
