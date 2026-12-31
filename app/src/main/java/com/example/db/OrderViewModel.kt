@@ -479,6 +479,19 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile
     private var activeListenersUid: String? = null
 
+    /**
+     * Prevents late network callbacks from an outgoing merchant session from mutating
+     * the current screen after logout or account switching.
+     */
+    private fun isCurrentMerchantSession(uid: String): Boolean {
+        if (uid.isBlank() || activeListenersUid?.let { it != uid } == true) return false
+        val user = safeCurrentUser() ?: return false
+        return user.uid == uid && user.isEmailVerified
+    }
+
+    private fun isActiveMerchantListenerSession(uid: String): Boolean =
+        activeListenersUid == uid && isCurrentMerchantSession(uid)
+
     @Volatile
     private var latestSubscriptionSnapshot: RawSubscriptionSnapshot = RawSubscriptionSnapshot()
     @Volatile
@@ -615,6 +628,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         orderTrackingListener = firestore.collection("orders")
             .document(cleanOrderId)
             .addSnapshotListener { snapshot, error ->
+                if (!isActiveMerchantListenerSession(uid)) return@addSnapshotListener
                 if (error != null) {
                     if (error.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
                         Log.e("OrderViewModel", "PERMISSION_DENIED tracking order $cleanOrderId: ${error.message}")
@@ -761,6 +775,8 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
     private fun attachCaptainProfileListener(captId: String, orderId: String? = null) {
         captainTrackingListener?.remove()
         captainTrackingListener = null
+        val ownerUid = activeListenersUid ?: return
+        if (!isActiveMerchantListenerSession(ownerUid)) return
         currentTrackedCaptainId = captId
 
         val firestore = try {
@@ -773,6 +789,9 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         captainTrackingListener = firestore.collection("captains")
             .document(captId)
             .addSnapshotListener { captSnap, error ->
+                if (!isActiveMerchantListenerSession(ownerUid) || currentTrackedCaptainId != captId) {
+                    return@addSnapshotListener
+                }
                 if (error != null) {
                     if (error.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
                         Log.e("OrderViewModel", "PERMISSION_DENIED listening to captain $captId: ${error.message}")
@@ -786,6 +805,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                 try {
                     if (captSnap != null && captSnap.exists()) {
                         viewModelScope.launch(Dispatchers.IO) {
+                            if (!isActiveMerchantListenerSession(ownerUid) || currentTrackedCaptainId != captId) return@launch
                             try {
                                 val realName = captSnap.getAnyString(
                                     "name", "fullName", "full_name", "driver_name", "driverName", "displayName", "captainName", "userName"
@@ -798,6 +818,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                                     orderId = orderId,
                                     lookupIds = arrayOf(captSnap.id, captId)
                                 )
+                                if (!isActiveMerchantListenerSession(ownerUid) || currentTrackedCaptainId != captId) return@launch
                                 val geo = captSnap.safeGeoPoint("location") ?: captSnap.safeGeoPoint("currentLocation")
                                 val lat = geo?.latitude ?: (captSnap.get("latitude") as? Number)?.toDouble()
                                 val lng = geo?.longitude ?: (captSnap.get("longitude") as? Number)?.toDouble()
@@ -816,6 +837,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                                 }
 
                                 withContext(Dispatchers.Main) {
+                                    if (!isActiveMerchantListenerSession(ownerUid) || currentTrackedCaptainId != captId) return@withContext
                                     val currentTracked = _trackedCaptainInfo.value
                                     if (currentTracked != null && (currentTracked.captainId == captId || currentTracked.captainId.isBlank())) {
                                         _trackedCaptainInfo.value = currentTracked.copy(
@@ -1084,6 +1106,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
 
         merchantProfileListener = firestore.collection("merchants").document(uid)
             .addSnapshotListener(MetadataChanges.INCLUDE) { mSnap, mErr ->
+                if (!isActiveMerchantListenerSession(uid)) return@addSnapshotListener
                 if (mErr != null) {
                     if (mErr.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
                         Log.e("OrderViewModel", "PERMISSION_DENIED reading merchants/$uid: ${mErr.message}")
@@ -1144,6 +1167,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         merchantOrdersListener = firestore.collection("orders")
             .whereEqualTo("merchantId", uid)
             .addSnapshotListener { querySnapshot, error ->
+                if (!isActiveMerchantListenerSession(uid)) return@addSnapshotListener
                 if (error != null) {
                     Log.w("OrderViewModel", "Error listening to merchantId orders: ${error.message}")
                     if (error.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
@@ -1169,6 +1193,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         ordersListener = firestore.collection("orders")
             .whereEqualTo("userId", uid)
             .addSnapshotListener { querySnapshot, error ->
+                if (!isActiveMerchantListenerSession(uid)) return@addSnapshotListener
                 if (error != null) {
                     Log.w("OrderViewModel", "Error listening to userId orders: ${error.message}")
                     if (error.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
@@ -1490,6 +1515,8 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         captainId: String = "",
         onComplete: ((String) -> Unit)? = null
     ) {
+        val ownerUid = activeListenersUid ?: return
+        if (!isActiveMerchantListenerSession(ownerUid)) return
         val cleanPath = FirebaseStorageManager.extractStoragePathFromUrl(storagePath)
             .ifBlank { if (captainId.isNotBlank()) "captains/${captainId.trim()}/profile/profile.jpg" else "" }
         if (cleanPath.isEmpty()) {
@@ -1500,6 +1527,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         resolvedOrderStoragePhotoCache.remove(cleanPath)
 
         viewModelScope.launch(Dispatchers.IO) {
+            if (!isActiveMerchantListenerSession(ownerUid)) return@launch
             val resolved = try {
                 FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(
                     rawPathOrUrl = cleanPath,
@@ -1511,6 +1539,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             } catch (_: Exception) {
                 ""
             }
+            if (!isActiveMerchantListenerSession(ownerUid)) return@launch
             if (FirebaseStorageManager.isValidDisplayableCaptainPhoto(resolved)) {
                 resolvedOrderStoragePhotoCache[cleanPath] = resolved
                 if (captainId.isNotBlank()) {
@@ -1520,6 +1549,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 withContext(Dispatchers.Main) {
+                    if (!isActiveMerchantListenerSession(ownerUid)) return@withContext
                     val currentTracked = _trackedCaptainInfo.value
                     if (currentTracked != null && captainId.isNotBlank() && currentTracked.captainId == captainId.trim()) {
                         _trackedCaptainInfo.value = currentTracked.copy(photoUrl = resolved)
@@ -1528,6 +1558,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             withContext(Dispatchers.Main) {
+                if (!isActiveMerchantListenerSession(ownerUid)) return@withContext
                 onComplete?.invoke(resolved)
             }
         }
@@ -1539,6 +1570,8 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         captainOrderIds: Map<String, String> = emptyMap(),
         missingReceiptOrderIds: Set<String> = emptySet()
     ) {
+        val ownerUid = activeListenersUid ?: return
+        if (!isActiveMerchantListenerSession(ownerUid)) return
         val attemptTime = System.currentTimeMillis()
         val idsToQuery = captainIds.filter { id ->
             val prev = captainLookupTimestampMs[id] ?: 0L
@@ -1564,6 +1597,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         if (idsToQuery.isEmpty() && pathsToQuery.isEmpty() && receiptOrderIdsToDiscover.isEmpty()) return
 
         viewModelScope.launch(Dispatchers.IO) {
+            if (!isActiveMerchantListenerSession(ownerUid)) return@launch
             var updatedAny = false
             val db = try {
                 Firebase.firestore
@@ -1572,12 +1606,14 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             for ((rawPath, orderId) in pathsToQuery) {
+                if (!isActiveMerchantListenerSession(ownerUid)) return@launch
                 if (FirebaseStorageManager.isValidDisplayableCaptainPhoto(resolvedOrderStoragePhotoCache[rawPath])) continue
                 resolvedOrderStoragePhotoCache.remove(rawPath)
                 val resolved = FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(
                     rawPathOrUrl = rawPath,
                     orderId = orderId.ifBlank { null }
                 )
+                if (!isActiveMerchantListenerSession(ownerUid)) return@launch
                 if (FirebaseStorageManager.isValidDisplayableCaptainPhoto(resolved)) {
                     resolvedOrderStoragePhotoCache[rawPath] = resolved
                     updatedAny = true
@@ -1585,7 +1621,9 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             for (oid in receiptOrderIdsToDiscover) {
+                if (!isActiveMerchantListenerSession(ownerUid)) return@launch
                 val (foundUrl, foundPath) = FirebaseStorageManager.discoverOrderReceiptInStorage(oid)
+                if (!isActiveMerchantListenerSession(ownerUid)) return@launch
                 if (foundUrl.isNotBlank() && foundPath.isNotBlank()) {
                     discoveredOrderReceiptCache[oid] = Pair(foundUrl, foundPath)
                     resolvedOrderStoragePhotoCache[foundPath] = foundUrl
@@ -1594,6 +1632,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             for (captId in idsToQuery) {
+                if (!isActiveMerchantListenerSession(ownerUid)) return@launch
                 val orderId = captainOrderIds[captId]
                 try {
                     // Captain document IDs are Firebase Auth UIDs. Fetch only the assigned captain;
@@ -1601,6 +1640,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                     val snap = if (db != null) {
                         try { db.collection("captains").document(captId).get().await() } catch (_: Exception) { null }
                     } else null
+                    if (!isActiveMerchantListenerSession(ownerUid)) return@launch
                     if (snap != null && snap.exists()) {
                         val name = snap.getAnyString(
                             "name", "fullName", "full_name", "driver_name", "driverName", "displayName", "captainName", "userName"
@@ -1626,6 +1666,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                             captainId = captId,
                             orderId = orderId
                         )
+                        if (!isActiveMerchantListenerSession(ownerUid)) return@launch
                         val previous = captainInfoCache[captId]
                         if (FirebaseStorageManager.isValidDisplayableCaptainPhoto(storagePhoto)) {
                             captainInfoCache[captId] = CaptainLocationInfo(
@@ -1646,6 +1687,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
 
             if (updatedAny) {
                 withContext(Dispatchers.Main) {
+                    if (!isActiveMerchantListenerSession(ownerUid)) return@withContext
                     val currentTracked = _trackedCaptainInfo.value
                     if (currentTracked != null && currentTracked.captainId.isNotBlank()) {
                         val cached = captainInfoCache[currentTracked.captainId]
@@ -2238,7 +2280,10 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         onSuccess: () -> Unit = {},
         onError: (String) -> Unit = {}
     ) {
+        val ownerUid = safeCurrentUser()?.uid ?: return
+        if (!isCurrentMerchantSession(ownerUid)) return
         viewModelScope.launch {
+            if (!isCurrentMerchantSession(ownerUid)) return@launch
             if (!NetworkHelper.isNetworkAvailable(getApplication())) {
                 val noNetMsg = "أنت غير متصل بالإنترنت!"
                 _snackbarMessage.value = noNetMsg
@@ -2255,6 +2300,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                     orderId = matchedDoc.id,
                     confirmed = true
                 ).getOrElse { throw it }
+                if (!isCurrentMerchantSession(ownerUid)) return@launch
 
                 val docRealId = matchedDoc.id
                 _firestoreOrders.value = _firestoreOrders.value.map { item ->
@@ -2274,6 +2320,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                 _snackbarMessage.value = "تم تأكيد البيانات بنجاح ✓ يمكن للكابتن إكمال توصيل الطلب الآن."
                 onSuccess()
             } catch (e: Exception) {
+                if (!isCurrentMerchantSession(ownerUid)) return@launch
                 Log.e("OrderViewModel", "Error confirming customer details: ${e.message}", e)
                 val err = "حدث خطأ أثناء تأكيد البيانات: ${e.localizedMessage ?: "يرجى المحاولة مرة أخرى"}"
                 _snackbarMessage.value = err
@@ -2290,7 +2337,10 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         onSuccess: () -> Unit = {},
         onError: (String) -> Unit = {}
     ) {
+        val ownerUid = safeCurrentUser()?.uid ?: return
+        if (!isCurrentMerchantSession(ownerUid)) return
         viewModelScope.launch {
+            if (!isCurrentMerchantSession(ownerUid)) return@launch
             if (!NetworkHelper.isNetworkAvailable(getApplication())) {
                 val noNetMsg = "أنت غير متصل بالإنترنت!"
                 _snackbarMessage.value = noNetMsg
@@ -2313,6 +2363,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                     confirmed = false,
                     rejectionReason = reason.trim()
                 ).getOrElse { throw it }
+                if (!isCurrentMerchantSession(ownerUid)) return@launch
 
                 val docRealId = matchedDoc.id
                 _firestoreOrders.value = _firestoreOrders.value.map { item ->
@@ -2333,6 +2384,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                 _snackbarMessage.value = "تم رفض بيانات العميل مع إرسال السبب للكابتن لإعادة الرفع."
                 onSuccess()
             } catch (e: Exception) {
+                if (!isCurrentMerchantSession(ownerUid)) return@launch
                 Log.e("OrderViewModel", "Error rejecting customer details: ${e.message}", e)
                 val err = "حدث خطأ أثناء رفض البيانات: ${e.localizedMessage ?: "يرجى المحاولة مرة أخرى"}"
                 _snackbarMessage.value = err
@@ -2349,7 +2401,10 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         onSuccess: () -> Unit = {},
         onError: ((String) -> Unit)? = null
     ) {
+        val ownerUid = safeCurrentUser()?.uid ?: return
+        if (!isCurrentMerchantSession(ownerUid)) return
         viewModelScope.launch {
+            if (!isCurrentMerchantSession(ownerUid)) return@launch
             if (!NetworkHelper.isNetworkAvailable(getApplication())) {
                 val noNetMsg = "لا يمكن إلغاء الطلب: أنت غير متصل بالإنترنت!"
                 _snackbarMessage.value = noNetMsg
@@ -2364,6 +2419,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                     orderId = matchedDoc.id,
                     reason = reason
                 ).getOrElse { throw it }
+                if (!isCurrentMerchantSession(ownerUid)) return@launch
 
                 val docRealId = matchedDoc.id
                 pendingCreatedOrders.remove(docRealId)
@@ -2380,6 +2436,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                 _snackbarMessage.value = "تم إلغاء الطلب بنجاح"
                 onSuccess()
             } catch (e: Exception) {
+                if (!isCurrentMerchantSession(ownerUid)) return@launch
                 Log.e("OrderViewModel", "Error cancelling order through server", e)
                 val error = "تعذر إلغاء الطلب: ${e.localizedMessage ?: "يرجى المحاولة مرة أخرى"}"
                 _snackbarMessage.value = error
@@ -2428,7 +2485,10 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             NetworkHelper.notifyNoInternet(getApplication(), "تعديل بيانات الطلب")
             return
         }
+        val ownerUid = safeCurrentUser()?.uid ?: return
+        if (!isCurrentMerchantSession(ownerUid)) return
         viewModelScope.launch {
+            if (!isCurrentMerchantSession(ownerUid)) return@launch
             try {
                 val matchedDoc = findMerchantOrderDocument(orderId)
                     ?: throw IllegalStateException("الطلب غير موجود في قاعدة البيانات")
@@ -2452,6 +2512,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                     deliveryNotes = existingNotes,
                     serviceFee = serviceFee
                 ).getOrElse { throw it }
+                if (!isCurrentMerchantSession(ownerUid)) return@launch
 
                 // Update local Room only after the server has accepted the change.
                 repository.updateOrderDetails(
@@ -2465,6 +2526,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                 _snackbarMessage.value = "تم تحديث بيانات الطلب بنجاح"
                 refreshRestaurantFeed()
             } catch (e: Exception) {
+                if (!isCurrentMerchantSession(ownerUid)) return@launch
                 Log.e("OrderViewModel", "Error updating order details through server", e)
                 _snackbarMessage.value = "تعذر تعديل بيانات الطلب: ${e.localizedMessage ?: "يرجى المحاولة مرة أخرى"}"
             }
@@ -2700,6 +2762,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         restaurantSubListener = subscriptionRepository.observeSubscriptionDocument(
             uid = uid,
             onSnapshot = { raw, fromServer ->
+                if (!isActiveMerchantListenerSession(uid)) return@observeSubscriptionDocument
                 val currentVer = latestSubscriptionSnapshot.subscriptionVersion ?: 0L
                 val incomingVer = raw.subscriptionVersion ?: 0L
                 // Always trust live server snapshots so Admin creations/cancellations without version bumps apply immediately
@@ -2720,6 +2783,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                 recomputeSubscriptionState()
             },
             onError = { error ->
+                if (!isActiveMerchantListenerSession(uid)) return@observeSubscriptionDocument
                 Log.w("OrderViewModel", "Error listening to subscriptions/$uid: ${error.message}")
                 if (!NetworkHelper.isOnline.value) {
                     hasVerifiedServerSubscriptionOnce = false
@@ -2737,6 +2801,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         merchantSubscriptionsQueryListener = subscriptionRepository.observeMerchantSubscriptionsQuery(
             uid = uid,
             onSnapshots = { docs, fromServer ->
+                if (!isActiveMerchantListenerSession(uid)) return@observeMerchantSubscriptionsQuery
                 latestQuerySubscriptionSnapshots = docs
                 if (fromServer && NetworkHelper.isOnline.value) {
                     hasVerifiedServerSubscriptionOnce = true
@@ -2746,6 +2811,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                 recomputeSubscriptionState()
             },
             onError = { error ->
+                if (!isActiveMerchantListenerSession(uid)) return@observeMerchantSubscriptionsQuery
                 Log.w("OrderViewModel", "Error listening to subscriptions query for $uid: ${error.message}")
                 if (error.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
                     merchantSubscriptionsQueryListener?.remove()
@@ -2763,10 +2829,12 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         subscriptionHistoryListener = subscriptionRepository.observeSubscriptionHistory(
             uid = uid,
             onHistory = { archivedHistory ->
+                if (!isActiveMerchantListenerSession(uid)) return@observeSubscriptionHistory
                 latestArchivedHistoryItems = archivedHistory
                 recomputeSubscriptionState()
             },
             onError = { error ->
+                if (!isActiveMerchantListenerSession(uid)) return@observeSubscriptionHistory
                 Log.w("OrderViewModel", "Error listening to subscription_history for $uid: ${error.message}")
                 if (error.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
                     subscriptionHistoryPermDenied = true
@@ -2780,9 +2848,11 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         manualRequestsListener = subscriptionRepository.observeManualSubscriptionRequests(
             uid = uid,
             onRequests = { requests ->
+                if (!isActiveMerchantListenerSession(uid)) return@observeManualSubscriptionRequests
                 handleManualRequestsUpdated(requests)
             },
             onError = { error ->
+                if (!isActiveMerchantListenerSession(uid)) return@observeManualSubscriptionRequests
                 Log.w("OrderViewModel", "Error listening to manual_subscription_requests for $uid: ${error.message}")
                 if (error.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
                     manualRequestsListener?.remove()
@@ -2796,11 +2866,13 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         merchantPaymentsListener = subscriptionRepository.observeMerchantPayments(
             uid = uid,
             onPayments = { payments ->
+                if (!isActiveMerchantListenerSession(uid)) return@observeMerchantPayments
                 _isLoadingPayments.value = false
                 _paymentsError.value = null
                 handleMerchantPaymentsUpdated(payments)
             },
             onError = { error ->
+                if (!isActiveMerchantListenerSession(uid)) return@observeMerchantPayments
                 Log.w("OrderViewModel", "Error listening to payments for $uid: ${error.message}")
                 _isLoadingPayments.value = false
                 _paymentsError.value = "تعذر تحميل سجل المدفوعات (${error.localizedMessage ?: "خطأ في الاتصال"})."
@@ -3008,11 +3080,13 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshPaymentsAndRequestsFromServer(uid: String = safeCurrentUser()?.uid.orEmpty()) {
-        if (uid.isBlank() || !NetworkHelper.isOnline.value) return
+        if (!isCurrentMerchantSession(uid) || !NetworkHelper.isOnline.value) return
         viewModelScope.launch {
+            if (!isCurrentMerchantSession(uid)) return@launch
             _isLoadingPayments.value = true
             _paymentsError.value = null
             val payRes = subscriptionRepository.fetchMerchantPaymentsFromServer(uid)
+            if (!isCurrentMerchantSession(uid)) return@launch
             payRes.onSuccess { list ->
                 handleMerchantPaymentsUpdated(list)
                 _paymentsError.value = null
@@ -3023,16 +3097,22 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             }
             _isLoadingPayments.value = false
 
-            subscriptionRepository.fetchManualSubscriptionRequestsFromServer(uid).onSuccess { reqs ->
+            val requestsResult = subscriptionRepository.fetchManualSubscriptionRequestsFromServer(uid)
+            if (!isCurrentMerchantSession(uid)) return@launch
+            requestsResult.onSuccess { reqs ->
                 handleManualRequestsUpdated(reqs)
             }
 
-            subscriptionRepository.fetchSubscriptionHistoryFromServer(uid).onSuccess { archived ->
+            val historyResult = subscriptionRepository.fetchSubscriptionHistoryFromServer(uid)
+            if (!isCurrentMerchantSession(uid)) return@launch
+            historyResult.onSuccess { archived ->
                 latestArchivedHistoryItems = archived
                 recomputeSubscriptionState()
             }
 
-            subscriptionRepository.fetchSubscriptionPackagesFromServer().onSuccess { pkgs ->
+            val packagesResult = subscriptionRepository.fetchSubscriptionPackagesFromServer()
+            if (!isCurrentMerchantSession(uid)) return@launch
+            packagesResult.onSuccess { pkgs ->
                 _isLoadingPackages.value = false
                 _packagesError.value = null
                 latestCollectionPackages = pkgs
@@ -3057,13 +3137,14 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             uid = uid,
             forceManual = forceManual
         ) { targetUid ->
-            if (!NetworkHelper.isOnline.value) return@launchOrCoalesce
+            if (!isCurrentMerchantSession(targetUid) || !NetworkHelper.isOnline.value) return@launchOrCoalesce
             if (!hasVerifiedServerSubscriptionOnce) {
                 isInitialSubscriptionCheckInProgress = true
                 recomputeSubscriptionState()
             }
             try {
                 val result = subscriptionRepository.fetchAuthoritativeSubscription(targetUid)
+                if (!isCurrentMerchantSession(targetUid)) return@launchOrCoalesce
                 if (result.subscriptionSnapshot != null) {
                     // Authoritative Source.SERVER result always replaces potentially stale state
                     latestSubscriptionSnapshot = result.subscriptionSnapshot
@@ -3105,6 +3186,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
+                if (!isCurrentMerchantSession(targetUid)) return@launchOrCoalesce
                 val detail = inspectSubscriptionVerificationError(e)
                 Log.e(
                     "OrderViewModel",
