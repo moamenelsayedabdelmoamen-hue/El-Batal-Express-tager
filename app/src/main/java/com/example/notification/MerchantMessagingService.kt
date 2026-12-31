@@ -111,6 +111,9 @@ class MerchantMessagingService : FirebaseMessagingService() {
         private var isTokenDetachmentInProgress: Boolean = false
 
         @Volatile
+        private var lastDetachedMerchantUid: String? = null
+
+        @Volatile
         private var lastSyncedUid: String? = null
 
         @Volatile
@@ -136,6 +139,7 @@ class MerchantMessagingService : FirebaseMessagingService() {
             fcmRegistrationHardFailed = false
             lastSyncedUid = null
             lastKnownToken = null
+            lastDetachedMerchantUid = null
             isTokenDetachmentInProgress = false
         }
 
@@ -145,7 +149,12 @@ class MerchantMessagingService : FirebaseMessagingService() {
 
             tokenSyncMutex.lock()
             try {
-                if (fcmRegistrationHardFailed) return
+                if (fcmRegistrationHardFailed || isTokenDetachmentInProgress) return
+                val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return
+                if (authUser.uid != cleanUid || !authUser.isEmailVerified) return
+
+                // A deliberate sync from the newly authenticated session permits that UID to register again.
+                lastDetachedMerchantUid = null
                 // Avoid hammering FirebaseInstanceId on every screen transition / listener re-attach.
                 if (lastSyncedUid == cleanUid && !lastKnownToken.isNullOrBlank()) {
                     return
@@ -187,14 +196,19 @@ class MerchantMessagingService : FirebaseMessagingService() {
         suspend fun clearCurrentFcmTokenForMerchant(uid: String) {
             val cleanUid = uid.trim()
             if (cleanUid.isBlank()) return
-            val cachedToken = lastKnownToken
-            lastSyncedUid = null
-            if (fcmRegistrationHardFailed && cachedToken.isNullOrBlank()) {
-                return
-            }
-            isTokenDetachmentInProgress = true
-            var resolvedToken = cachedToken
+
+            // Serialize cleanup with every in-flight token read/write for this installation.
+            tokenSyncMutex.lock()
             try {
+                val cachedToken = lastKnownToken
+                lastDetachedMerchantUid = cleanUid
+                lastSyncedUid = null
+                if (fcmRegistrationHardFailed && cachedToken.isNullOrBlank()) {
+                    return
+                }
+                isTokenDetachmentInProgress = true
+                var resolvedToken = cachedToken
+                try {
                 kotlinx.coroutines.withTimeout(5_000L) {
                     if (resolvedToken.isNullOrBlank() && !fcmRegistrationHardFailed) {
                         resolvedToken = Firebase.messaging.token.await()
@@ -236,16 +250,25 @@ class MerchantMessagingService : FirebaseMessagingService() {
                         Log.w(TAG, "Failed to delete local FCM token: ${e.message}")
                     }
                 }
-                isTokenDetachmentInProgress = false
+                    isTokenDetachmentInProgress = false
+                }
+            } finally {
+                tokenSyncMutex.unlock()
             }
         }
 
         private suspend fun persistTokenForCurrentMerchant(token: String) {
-            if (isTokenDetachmentInProgress) return
-            val user = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return
-            if (!user.isEmailVerified || token.isBlank()) return
-            persistToken(user.uid, token)
-            lastSyncedUid = user.uid
+            if (token.isBlank()) return
+            tokenSyncMutex.lock()
+            try {
+                if (isTokenDetachmentInProgress) return
+                val user = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return
+                if (!user.isEmailVerified || lastDetachedMerchantUid == user.uid) return
+                persistToken(user.uid, token)
+                lastSyncedUid = user.uid
+            } finally {
+                tokenSyncMutex.unlock()
+            }
         }
 
         private suspend fun persistToken(uid: String, token: String) {
