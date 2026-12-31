@@ -352,7 +352,6 @@ service cloud.firestore {
       allow update: if isSignedIn()
         && isValidId(merchantId)
         && (
-          isAdmin() ||
           (
             request.auth.uid == merchantId
             // We are already matching merchants/{merchantId}; inspect the existing
@@ -363,7 +362,8 @@ service cloud.firestore {
             && (!('emailVerified' in incoming().diff(existing()).affectedKeys())
               || incoming().emailVerified == false
               || request.auth.token.email_verified == true)
-          )
+          ) ||
+          isAdmin()
         );
 
       // Merchant notifications are server-created; owners may read them and mark them read only.
