@@ -32,8 +32,9 @@ service firebase.storage {
 
     // Trusted DB-backed merchant account check
     function isMerchantAccount() {
-      return isAuthenticated() &&
-        firestore.exists(/databases/(default)/documents/merchants/$(request.auth.uid));
+      return isAuthenticated()
+        && firestore.exists(/databases/(default)/documents/merchants/$(request.auth.uid))
+        && firestore.get(/databases/(default)/documents/merchants/$(request.auth.uid)).data.accountType == 'merchant';
     }
 
     function isValidImageUpload() {
