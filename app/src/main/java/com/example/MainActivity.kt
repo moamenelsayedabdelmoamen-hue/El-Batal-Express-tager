@@ -98,6 +98,9 @@ object SubscriptionRoute
 object PaymentsRoute
 
 @Serializable
+object MerchantInboxRoute
+
+@Serializable
 data class VodafoneCashPaymentRoute(val planId: String)
 
 @Serializable
@@ -124,6 +127,7 @@ class MainActivity : ComponentActivity() {
     const val EXTRA_START_DESTINATION = "extra_start_destination"
     const val START_DESTINATION_DASHBOARD = "restaurant_dashboard"
     const val START_DESTINATION_LOGIN = "login"
+    const val START_DESTINATION_INBOX = "merchant_inbox"
   }
 
   private fun safeCurrentFirebaseUser(): com.google.firebase.auth.FirebaseUser? = try {
@@ -217,6 +221,7 @@ class MainActivity : ComponentActivity() {
           val liveUser = safeCurrentFirebaseUser() ?: currentUser
           val isVerifiedSession = liveUser != null && liveUser.isEmailVerified
           when {
+            isVerifiedSession && requestedStart == START_DESTINATION_INBOX -> MerchantInboxRoute
             isVerifiedSession -> RestaurantDashboardRoute
             requestedStart == START_DESTINATION_LOGIN -> LoginRoute
             else -> LoginRoute
@@ -307,6 +312,15 @@ class MainActivity : ComponentActivity() {
                   onOpenPayments = { navController.navigate(PaymentsRoute) },
                   orderViewModel = orderViewModel
                 )
+              }
+              composable<MerchantInboxRoute> {
+                if (safeCurrentFirebaseUser()?.isEmailVerified == true) {
+                  MerchantInboxScreen(onBack = { navController.popBackStack() })
+                } else {
+                  androidx.compose.runtime.LaunchedEffect(Unit) {
+                    navController.navigate(LoginRoute) { popUpTo(0) { inclusive = true } }
+                  }
+                }
               }
               composable<PaymentsRoute> {
                 androidx.compose.runtime.LaunchedEffect(Unit) {
@@ -410,6 +424,7 @@ class MainActivity : ComponentActivity() {
                     onRestaurantClick = { navController.navigate(RestaurantDetailsRoute) },
                     onPlansClick = { navController.navigate(SubscriptionRoute) },
                     onPaymentsClick = { navController.navigate(PaymentsRoute) },
+                    onInboxClick = { navController.navigate(MerchantInboxRoute) },
                     onCaptainDashboardClick = {
                       android.widget.Toast.makeText(context, "لوحة الكابتن مخصصة لتطبيق الكباتن فقط", android.widget.Toast.LENGTH_SHORT).show()
                     },
