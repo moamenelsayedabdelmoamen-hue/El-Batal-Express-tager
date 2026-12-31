@@ -54,10 +54,26 @@ jobs:
         run: gradle :app:testDebugUnitTest
       - name: Verify optimized release bytecode with R8
         run: gradle :app:minifyReleaseWithR8
+      # This temporary key is CI-only. It validates release packaging and is
+      # never intended for Google Play uploads or production signing.
+      - name: Generate CI-only release signing key
+        run: |
+          keytool -genkeypair -v -keystore ci-upload-key.jks -storepass ci-only-password -alias upload -keypass ci-only-password -dname "CN=CI Validation,O=El Batal Express,C=EG" -keyalg RSA -keysize 2048 -validity 10000
+      - name: Assemble signed release APK and Android App Bundle
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/ci-upload-key.jks
+          STORE_PASSWORD: ci-only-password
+          KEY_PASSWORD: ci-only-password
+        run: |
+          gradle :app:assembleRelease
+          gradle :app:bundleRelease
       - name: Assemble debug APK
         run: gradle :app:assembleDebug
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ github.event.repository.name }}-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: ${{ github.event.repository.name }}-android-validation-artifacts
+          path: |
+            app/build/outputs/apk/debug/app-debug.apk
+            app/build/outputs/apk/release/app-release.apk
+            app/build/outputs/bundle/release/app-release.aab
           if-no-files-found: error
