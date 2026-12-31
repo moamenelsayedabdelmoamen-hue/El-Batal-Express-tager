@@ -567,6 +567,8 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
     val trackedCaptainInfo: StateFlow<CaptainLocationInfo?> = _trackedCaptainInfo.asStateFlow()
 
     fun updateRestaurantLocation(lat: Double, lng: Double, onComplete: ((Boolean) -> Unit)? = null) {
+        val ownerUid = safeCurrentUser()?.uid ?: return
+        if (!isCurrentMerchantSession(ownerUid)) return
         if (!NetworkHelper.isNetworkAvailable(getApplication())) {
             val noNetMsg = "لا يمكن تعديل الموقع: أنت غير متصل بالإنترنت!"
             _snackbarMessage.value = noNetMsg
@@ -575,21 +577,25 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val geoPoint = GeoPoint(lat, lng)
-        _restaurantProfile.value = _restaurantProfile.value.copy(
-            location = geoPoint,
-            latitude = lat,
-            longitude = lng
-        )
         val currentUser = Firebase.auth.currentUser
-        if (currentUser == null || !currentUser.isEmailVerified) {
+        if (currentUser == null || !currentUser.isEmailVerified || currentUser.uid != ownerUid) {
             onComplete?.invoke(false)
             return
         }
-        val uid = currentUser.uid
+        val uid = ownerUid
+        if (_restaurantProfile.value.uid == uid || _restaurantProfile.value.ownerId == uid) {
+            _restaurantProfile.value = _restaurantProfile.value.copy(
+                location = geoPoint,
+                latitude = lat,
+                longitude = lng
+            )
+        }
         viewModelScope.launch {
+            if (!isCurrentMerchantSession(uid)) return@launch
             try {
                 val merchantDocRef = Firebase.firestore.collection("merchants").document(uid)
                 val existing = merchantDocRef.get().await()
+                if (!isCurrentMerchantSession(uid)) return@launch
                 if (!existing.exists() || existing.safeString("accountType")?.trim()?.lowercase() != "merchant") {
                     _snackbarMessage.value = "لا يمكن حفظ الموقع: حساب التاجر غير موجود في merchants"
                     onComplete?.invoke(false)
@@ -601,10 +607,15 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                     "longitude" to lng,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
+                if (!isCurrentMerchantSession(uid)) return@launch
                 merchantDocRef.set(updates, SetOptions.merge()).await()
+                if (!isCurrentMerchantSession(uid)) return@launch
                 _snackbarMessage.value = "تم حفظ موقع المتجر بنجاح"
                 onComplete?.invoke(true)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (e: Exception) {
+                if (!isCurrentMerchantSession(uid)) return@launch
                 Log.e("OrderViewModel", "Failed to update merchant location: ${e.message}", e)
                 _snackbarMessage.value = "تعذر حفظ الموقع: ${e.localizedMessage}"
                 onComplete?.invoke(false)
@@ -2578,6 +2589,9 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val uid = currentUser.uid
+        if (!isCurrentMerchantSession(uid)) return
+        val ownerProfile = _restaurantProfile.value.takeIf { it.uid == uid || it.ownerId == uid }
+        val ownerEmail = currentUser.email.orEmpty()
         val finalName = name.ifBlank { getApplication<Application>().getString(R.string.restaurant_name_default) }
         val cleanLocationUrl = locationUrl.trim()
 
@@ -2586,12 +2600,15 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         _isSaveSuccess.value = false
 
         viewModelScope.launch(Dispatchers.IO) {
+            if (!isCurrentMerchantSession(uid)) return@launch
             try {
                 withTimeout(20000L) {
+                    if (!isCurrentMerchantSession(uid)) return@withTimeout
                     Log.d("FIREBASE_DEBUG", "START_SAVING merchants/$uid: Name='$finalName', Phone='$phone', Address='$address'")
 
                     val merchantDocRef = Firebase.firestore.collection("merchants").document(uid)
                     val existingDoc = merchantDocRef.get().await()
+                    if (!isCurrentMerchantSession(uid)) return@withTimeout
                     if (!existingDoc.exists() || existingDoc.safeString("accountType")?.trim()?.lowercase() != "merchant") {
                         throw IllegalStateException("لا يوجد حساب تاجر صالح مسجل لهذا المستخدم في merchants/$uid")
                     }
@@ -2599,11 +2616,11 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                     val existingRemoteLogoUrl = existingDoc.safeString("logo")
                         ?: existingDoc.safeString("photoUrl")
                         ?: existingDoc.safeString("logoUrl")
-                        ?: _restaurantProfile.value.photoUrl
-                        ?: _restaurantProfile.value.logoUrl
+                        ?: ownerProfile?.photoUrl
+                        ?: ownerProfile?.logoUrl
                         ?: ""
                     val existingStoragePath = existingDoc.safeString("storagePath")
-                        ?: _restaurantProfile.value.storagePath
+                        ?: ownerProfile?.storagePath
 
                     // 1. رفع الصورة الجديدة حصرياً إلى Firebase Storage مع حماية الصورة السابقة عند الفشل
                     val currentImg = imageUri?.trim()
@@ -2616,6 +2633,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                         if (result.isFailure) {
                             throw IllegalStateException("تعذر رفع الصورة الجديدة إلى Firebase Storage؛ تم الاحتفاظ بصورتك السابقة دون تغيير")
                         }
+                        if (!isCurrentMerchantSession(uid)) return@withTimeout
                         result
                     } else {
                         null
@@ -2632,12 +2650,12 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                         ?: if (latitude != null && longitude != null) {
                             GeoPoint(latitude, longitude)
                         } else {
-                            _restaurantProfile.value.location
+                            ownerProfile?.location
                         }
 
                     val finalCategory = category.trim().ifBlank {
                         existingDoc.safeString("category")?.takeIf { it.isNotBlank() }
-                            ?: _restaurantProfile.value.category.ifBlank { "مطعم" }
+                            ?: ownerProfile?.category?.takeIf { it.isNotBlank() } ?: "مطعم"
                     }
 
                     // التحديث الحصري في مستند merchants/{uid} فقط دون لمس restaurants أو captains أو users
@@ -2645,7 +2663,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                         "uid" to uid,
                         "name" to finalName,
                         "phone" to phone.trim(),
-                        "email" to (currentUser.email ?: ""),
+                        "email" to ownerEmail,
                         "address" to address.trim(),
                         "category" to finalCategory,
                         "locationUrl" to cleanLocationUrl,
@@ -2665,7 +2683,9 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                         updateMap["longitude"] = targetLocation.longitude
                     }
 
+                    if (!isCurrentMerchantSession(uid)) return@withTimeout
                     merchantDocRef.set(updateMap, SetOptions.merge()).await()
+                    if (!isCurrentMerchantSession(uid)) return@withTimeout
                     Log.d("FIREBASE_DEBUG", "MERCHANTS_DOC_UPDATED_EXCLUSIVELY: merchants/$uid")
 
                     _restaurantProfile.value = RestaurantProfile(
@@ -2676,7 +2696,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                         logoUrl = finalLogoUrl.ifBlank { existingRemoteLogoUrl.ifBlank { null } },
                         photoUrl = finalLogoUrl.ifBlank { existingRemoteLogoUrl.ifBlank { null } },
                         storagePath = finalStoragePath,
-                        email = Firebase.auth.currentUser?.email ?: "",
+                        email = ownerEmail,
                         category = finalCategory,
                         ownerId = uid,
                         uid = uid,
@@ -2688,17 +2708,23 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                     Log.d("FIREBASE_DEBUG", "SAVE_COMPLETED_SUCCESSFULLY for UID: $uid")
                 }
             } catch (timeoutEx: TimeoutCancellationException) {
+                if (!isCurrentMerchantSession(uid)) return@launch
                 val timeoutError = "فشل الاتصال: استغرقت عملية الحفظ وقتاً أطول من اللازم، يرجى التحقق من الشبكة"
                 Log.e("FIREBASE_DEBUG", "TIMEOUT_ERROR: $timeoutError", timeoutEx)
                 _errorMessage.value = timeoutError
                 _isSaveSuccess.value = false
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (e: Exception) {
+                if (!isCurrentMerchantSession(uid)) return@launch
                 Log.e("FIREBASE_DEBUG", "FIRESTORE_WRITE_EXCEPTION: ${e.javaClass.simpleName} - ${e.message}", e)
                 val detailedError = e.localizedMessage ?: e.message ?: "فشل حفظ بيانات التاجر"
                 _errorMessage.value = detailedError
                 _isSaveSuccess.value = false
             } finally {
-                _isSaving.value = false
+                if (isCurrentMerchantSession(uid)) {
+                    _isSaving.value = false
+                }
             }
         }
     }
@@ -3374,6 +3400,8 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         onSuccess: (ManualSubscriptionSubmissionResult) -> Unit = {},
         onError: (String) -> Unit = {}
     ) {
+        val ownerUid = safeCurrentUser()?.uid ?: return
+        if (!isCurrentMerchantSession(ownerUid)) return
         // Guard against concurrent double-taps
         if (_manualSubscriptionUiState.value is ManualSubscriptionUiState.Submitting) {
             return
@@ -3442,6 +3470,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
 
         val normalizedPhone = MerchantSubscriptionRepository.normalizeEgyptianMobile(senderPhone)!!
         val uid = currentUser.uid
+        if (uid != ownerUid || !isCurrentMerchantSession(uid)) return
         val currentSubscription = _subscriptionStatus.value
         val idempotencyKey = if (currentSubscription.isResubmissionRequired && !currentSubscription.pendingRequestId.isNullOrBlank()) {
             currentSubscription.pendingRequestId.trim()
@@ -3450,6 +3479,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch {
+            if (!isCurrentMerchantSession(uid)) return@launch
             _manualSubscriptionUiState.value = ManualSubscriptionUiState.Submitting("جاري رفع صورة إيصال التحويل إلى Firebase Storage...")
 
             val uploadResult = FirebaseStorageManager.uploadSubscriptionReceiptImage(
@@ -3458,6 +3488,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                 requestId = idempotencyKey,
                 localUriString = receiptLocalUri!!
             )
+            if (!isCurrentMerchantSession(uid)) return@launch
             if (uploadResult.isFailure) {
                 val uploadErr = uploadResult.exceptionOrNull()?.message
                     ?: "تعذر رفع صورة إيصال التحويل. يرجى التأكد من الإنترنت والمحاولة مرة أخرى."
@@ -3489,6 +3520,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                 fallbackMaxCaptains = trustedPlan.maxCaptains,
                 fallbackDurationDays = trustedPlan.durationDays
             )
+            if (!isCurrentMerchantSession(uid)) return@launch
             if (submitResult.isFailure) {
                 val submitErr = submitResult.exceptionOrNull()?.message
                     ?: "تعذر إرسال طلب الاشتراك للمراجعة. يرجى المحاولة مرة أخرى."
@@ -3621,6 +3653,8 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
         _errorMessage.value = null
         _pushNotificationState.value = null
         _latestCreatedOrderCode.value = null
+        _isSaving.value = false
+        _isSaveSuccess.value = false
     }
 }
 
