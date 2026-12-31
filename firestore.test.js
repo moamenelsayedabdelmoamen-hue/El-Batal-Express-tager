@@ -389,7 +389,9 @@ test("Ongoing orders, Captain delivery workflow, Captain earnings protection, an
   // Ongoing order remains readable & confirmable by Merchant even after subscription suspension
   await assertSucceeds(merchDb.collection("orders").doc("ord_active").get());
   await assertSucceeds(merchDb.collection("orders").doc("ord_legacy_rest").get());
-  await assertSucceeds(
+  // Merchant confirmation/rejection is server-authoritative and must use merchantConfirmOrder.
+  // Direct client writes to these protected order lifecycle fields are intentionally denied.
+  await assertFails(
     merchDb.collection("orders").doc("ord_active").update({ customerDetailsConfirmed: true })
   );
 
