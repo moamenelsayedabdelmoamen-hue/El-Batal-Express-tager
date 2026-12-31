@@ -2262,6 +2262,7 @@ fun RestaurantDashboardScreen(
     onLogout: () -> Unit = {},
     onCaptainDashboardClick: () -> Unit = {},
     onEditOrder: ((Int) -> Unit)? = null,
+    ordersEnabled: Boolean = true,
     orderViewModel: OrderViewModel = viewModel()
 ) {
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
@@ -2547,9 +2548,26 @@ fun RestaurantDashboardScreen(
 
                     // 2. Driver Request Hero Button (زر طلب كابتن)
                     item {
-                        DriverRequestHeroButton(
-                            onRequestCaptain = { showRequestCaptainDialog = true }
-                        )
+                        if (ordersEnabled) {
+                            DriverRequestHeroButton(
+                                onRequestCaptain = { showRequestCaptainDialog = true }
+                            )
+                        } else {
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = CardDefaults.cardColors(
+                                    containerColor = MaterialTheme.colorScheme.surfaceVariant
+                                ),
+                                shape = RoundedCornerShape(16.dp)
+                            ) {
+                                Text(
+                                    text = "استقبال الطلبات متوقف مؤقتًا من الإدارة.",
+                                    modifier = Modifier.padding(16.dp),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
                         Spacer(modifier = Modifier.height(14.dp))
                     }
 
@@ -2565,7 +2583,7 @@ fun RestaurantDashboardScreen(
                                 orderViewModel.setOrderRating(id, rating)
                             },
                             onEditOrder = onEditOrder,
-                            onRequestNewOrder = { showRequestCaptainDialog = true },
+                            onRequestNewOrder = if (ordersEnabled) ({ showRequestCaptainDialog = true }) else null,
                             onCancelOrder = { id ->
                                 orderViewModel.cancelOrder(id)
                             },
