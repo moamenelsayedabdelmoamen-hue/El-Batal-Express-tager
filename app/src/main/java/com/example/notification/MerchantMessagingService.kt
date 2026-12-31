@@ -59,6 +59,9 @@ class MerchantMessagingService : FirebaseMessagingService() {
                     "SUBSCRIPTION_REJECTED" -> "تم رفض طلب الاشتراك"
                     "SUBSCRIPTION_RESUBMISSION_REQUIRED" -> "مطلوب إعادة إرسال الإيصال"
                     "SUBSCRIPTION_EXPIRED" -> "انتهت صلاحية اشتراكك"
+                    "SUBSCRIPTION_RENEWED" -> "تم تجديد اشتراكك"
+                    "SUBSCRIPTION_REACTIVATED" -> "تمت إعادة تفعيل اشتراكك"
+                    "SUBSCRIPTION_CANCELLED" -> "تم إلغاء اشتراكك"
                     "SUBSCRIPTION_EXPIRING_SOON" -> "تنبيه قرب انتهاء الاشتراك"
                     else -> "تحديث على اشتراكك"
                 }
