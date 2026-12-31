@@ -1,10 +1,15 @@
 package com.example
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
@@ -42,6 +47,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -144,6 +150,19 @@ class MainActivity : ComponentActivity() {
     setContent {
       val isDarkMode by ThemeManager.isDarkModeState.collectAsStateWithLifecycle()
       ElBatalExpressTheme(darkTheme = isDarkMode, dynamicColor = false) {
+        val notificationPermissionLauncher = rememberLauncherForActivityResult(
+          contract = ActivityResultContracts.RequestPermission()
+        ) { granted ->
+          android.util.Log.i("MainActivity", "Notification permission granted: $granted")
+        }
+        LaunchedEffect(Unit) {
+          com.example.notification.NotificationHelper.ensurePushChannels(this@MainActivity)
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+          ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+          }
+        }
         var remoteConfigSnapshot by remember { mutableStateOf(MerchantRemoteConfigSnapshot()) }
         DisposableEffect(Unit) {
           val registration = MerchantRemoteConfig.start(this@MainActivity) { snapshot ->
