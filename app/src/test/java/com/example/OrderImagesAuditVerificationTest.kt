@@ -377,6 +377,96 @@ class OrderImagesAuditVerificationTest {
         assertFalse(sanitizedSignedUrl.contains("X-Goog-Signature"))
     }
 
+    // Scenario 9: a URL authorized for one order must never be reused for another order sharing the same Storage path.
+    @Test
+    fun scenario9_orderScopedStorageUrlsNeverCrossReuseAcrossOrders() = runTest {
+        val sharedCaptainPath = "captains/cap_shared/profile/profile.jpg"
+        val orderAUrl =
+            "https://firebasestorage.googleapis.com/v0/b/el-batal-express-956ae.appspot.com/o/captains%2Fcap_shared%2Fprofile%2Fprofile.jpg?alt=media&token=order-a-token"
+        val orderBUrl =
+            "https://firebasestorage.googleapis.com/v0/b/el-batal-express-956ae.appspot.com/o/captains%2Fcap_shared%2Fprofile%2Fprofile.jpg?alt=media&token=order-b-token"
+        val callableRequests = mutableListOf<String?>()
+
+        FirebaseStorageManager.storageUrlResolverDelegateForTest = object : FirebaseStorageManager.StorageUrlResolverDelegate {
+            override suspend fun getSdkDownloadUrl(storagePath: String): String = ""
+
+            override suspend fun getAuthorizedCallableUrl(storagePath: String, orderId: String?): String {
+                assertEquals(sharedCaptainPath, storagePath)
+                callableRequests.add(orderId)
+                return when (orderId) {
+                    "ord_scope_a" -> orderAUrl
+                    "ord_scope_b" -> orderBUrl
+                    else -> ""
+                }
+            }
+        }
+
+        val firstOrderUrl = FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(
+            sharedCaptainPath,
+            orderId = "ord_scope_a"
+        )
+        val secondOrderUrl = FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(
+            sharedCaptainPath,
+            orderId = "ord_scope_b"
+        )
+        val cachedFirstOrderUrl = FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(
+            sharedCaptainPath,
+            orderId = "ord_scope_a"
+        )
+
+        assertEquals(orderAUrl, firstOrderUrl)
+        assertEquals(orderBUrl, secondOrderUrl)
+        assertEquals(orderAUrl, cachedFirstOrderUrl)
+        assertEquals(listOf("ord_scope_a", "ord_scope_b"), callableRequests)
+    }
+
+    // Scenario 10: an in-flight resolution started before logout cannot repopulate the cleared cache.
+    @Test
+    fun scenario10_inFlightStorageResolutionCannotRestoreCacheAfterSessionClear() = runTest {
+        val receiptPath = "orders/ord_epoch_810/receipts/receipt.jpg"
+        val staleUrl =
+            "https://firebasestorage.googleapis.com/v0/b/el-batal-express-956ae.appspot.com/o/orders%2Ford_epoch_810%2Freceipts%2Freceipt.jpg?alt=media&token=old-session"
+        val freshUrl =
+            "https://firebasestorage.googleapis.com/v0/b/el-batal-express-956ae.appspot.com/o/orders%2Ford_epoch_810%2Freceipts%2Freceipt.jpg?alt=media&token=new-session"
+        val started = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val releaseFirst = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val calls = AtomicInteger(0)
+
+        FirebaseStorageManager.storageUrlResolverDelegateForTest = object : FirebaseStorageManager.StorageUrlResolverDelegate {
+            override suspend fun getSdkDownloadUrl(storagePath: String): String {
+                assertEquals(receiptPath, storagePath)
+                return when (calls.incrementAndGet()) {
+                    1 -> {
+                        started.complete(Unit)
+                        releaseFirst.await()
+                        staleUrl
+                    }
+                    else -> freshUrl
+                }
+            }
+
+            override suspend fun getAuthorizedCallableUrl(storagePath: String, orderId: String?): String = ""
+        }
+
+        val oldSessionRequest = async {
+            FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(receiptPath, orderId = "ord_epoch_810")
+        }
+        started.await()
+
+        // Simulate merchant logout while the previous session still has an image request in flight.
+        FirebaseStorageManager.clearResolvedStorageUrlCache()
+        releaseFirst.complete(Unit)
+        assertEquals(staleUrl, oldSessionRequest.await())
+
+        // The next session must do a fresh resolution rather than reading the stale URL from memory.
+        val secondSessionUrl = FirebaseStorageManager.resolveFirebaseStorageDownloadUrl(
+            receiptPath,
+            orderId = "ord_epoch_810"
+        )
+        assertEquals(freshUrl, secondSessionUrl)
+        assertEquals(2, calls.get())
+    }
+
     private fun readWorkspaceFile(relativePath: String): String {
         val candidates = listOf(
             File(relativePath),
