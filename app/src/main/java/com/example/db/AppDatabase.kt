@@ -40,7 +40,6 @@ abstract class AppDatabase : RoomDatabase() {
                     "elbatal_database"
                 )
                 .addMigrations(MIGRATION_6_7, MIGRATION_7_8)
-                .fallbackToDestructiveMigration()
                 .build()
                 INSTANCE = instance
                 instance
