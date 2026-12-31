@@ -4,6 +4,7 @@ on:
     paths:
       - "firestore.rules"
       - "storage.rules"
+      - "firestore.test.js"
       - "firebase.json"
       - ".github/workflows/firebase-rules.yml"
   push:
@@ -11,7 +12,9 @@ on:
     paths:
       - "firestore.rules"
       - "storage.rules"
+      - "firestore.test.js"
       - "firebase.json"
+      - ".github/workflows/firebase-rules.yml"
 jobs:
   validate:
     runs-on: ubuntu-latest
@@ -20,6 +23,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - run: node -e "JSON.parse(require('fs').readFileSync('firestore.indexes.json', 'utf8')); console.log('Firestore indexes JSON valid')"
-      - run: npm install --global firebase-tools
-      - run: firebase emulators:exec --only firestore,storage --project demo-elbatal "echo Firebase rules compiled"
+      - name: Validate Firestore indexes JSON
+        run: node -e "JSON.parse(require('fs').readFileSync('firestore.indexes.json', 'utf8')); console.log('Firestore indexes JSON valid')"
+      - name: Install Firebase test dependencies
+        run: npm install --no-save firebase-tools @firebase/rules-unit-testing firebase
+      - name: Execute Firestore security rules tests
+        run: npx firebase-tools emulators:exec --only firestore --project demo-no-project "node --test firestore.test.js"
