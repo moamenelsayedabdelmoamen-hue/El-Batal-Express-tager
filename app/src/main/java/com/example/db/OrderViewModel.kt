@@ -2320,6 +2320,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                 _snackbarMessage.value = "تم تأكيد البيانات بنجاح ✓ يمكن للكابتن إكمال توصيل الطلب الآن."
                 onSuccess()
             } catch (e: Exception) {
+                if (!isCurrentMerchantSession(ownerUid)) return@launch
                 Log.e("OrderViewModel", "Error confirming customer details: ${e.message}", e)
                 val err = "حدث خطأ أثناء تأكيد البيانات: ${e.localizedMessage ?: "يرجى المحاولة مرة أخرى"}"
                 _snackbarMessage.value = err
@@ -2383,6 +2384,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                 _snackbarMessage.value = "تم رفض بيانات العميل مع إرسال السبب للكابتن لإعادة الرفع."
                 onSuccess()
             } catch (e: Exception) {
+                if (!isCurrentMerchantSession(ownerUid)) return@launch
                 Log.e("OrderViewModel", "Error rejecting customer details: ${e.message}", e)
                 val err = "حدث خطأ أثناء رفض البيانات: ${e.localizedMessage ?: "يرجى المحاولة مرة أخرى"}"
                 _snackbarMessage.value = err
@@ -2434,6 +2436,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                 _snackbarMessage.value = "تم إلغاء الطلب بنجاح"
                 onSuccess()
             } catch (e: Exception) {
+                if (!isCurrentMerchantSession(ownerUid)) return@launch
                 Log.e("OrderViewModel", "Error cancelling order through server", e)
                 val error = "تعذر إلغاء الطلب: ${e.localizedMessage ?: "يرجى المحاولة مرة أخرى"}"
                 _snackbarMessage.value = error
@@ -2523,6 +2526,7 @@ class OrderViewModel(application: Application) : AndroidViewModel(application) {
                 _snackbarMessage.value = "تم تحديث بيانات الطلب بنجاح"
                 refreshRestaurantFeed()
             } catch (e: Exception) {
+                if (!isCurrentMerchantSession(ownerUid)) return@launch
                 Log.e("OrderViewModel", "Error updating order details through server", e)
                 _snackbarMessage.value = "تعذر تعديل بيانات الطلب: ${e.localizedMessage ?: "يرجى المحاولة مرة أخرى"}"
             }
