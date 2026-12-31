@@ -143,18 +143,32 @@ class MerchantMessagingService : FirebaseMessagingService() {
             isTokenDetachmentInProgress = false
         }
 
+        /**
+         * Called only after a fresh, verified merchant session has been established.
+         * This explicitly re-enables FCM for the account that just signed in.
+         */
+        fun onMerchantSessionStarted(uid: String) {
+            val cleanUid = uid.trim()
+            val user = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return
+            if (cleanUid.isBlank() || user.uid != cleanUid || !user.isEmailVerified) return
+            lastDetachedMerchantUid = null
+            lastSyncedUid = null
+            runCatching { Firebase.messaging.isAutoInitEnabled = true }
+        }
+
         suspend fun syncCurrentFcmTokenForMerchant(uid: String) {
             val cleanUid = uid.trim()
             if (cleanUid.isBlank() || fcmRegistrationHardFailed) return
 
             tokenSyncMutex.lock()
             try {
-                if (fcmRegistrationHardFailed || isTokenDetachmentInProgress) return
+                if (
+                    fcmRegistrationHardFailed ||
+                    isTokenDetachmentInProgress ||
+                    lastDetachedMerchantUid == cleanUid
+                ) return
                 val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return
                 if (authUser.uid != cleanUid || !authUser.isEmailVerified) return
-
-                // A deliberate sync from the newly authenticated session permits that UID to register again.
-                lastDetachedMerchantUid = null
                 // Avoid hammering FirebaseInstanceId on every screen transition / listener re-attach.
                 if (lastSyncedUid == cleanUid && !lastKnownToken.isNullOrBlank()) {
                     return
