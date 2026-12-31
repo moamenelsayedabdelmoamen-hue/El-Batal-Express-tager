@@ -17,6 +17,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 data class StorageUploadResult(
     val downloadUrl: String,
@@ -80,6 +81,8 @@ object FirebaseStorageManager {
     // In-memory audit log of migration records per merchant, enabling inspection and retry of failed items
     private val migrationAuditLog = ConcurrentHashMap<String, ImageMigrationRecord>()
     private val resolvedStorageUrlCache = ConcurrentHashMap<String, String>()
+    private val storageUrlCacheLock = Any()
+    private val storageUrlCacheEpoch = AtomicLong(0L)
 
     private const val MAX_RESOLVED_STORAGE_URL_CACHE_ENTRIES = 256
 
@@ -88,20 +91,28 @@ object FirebaseStorageManager {
      * under a path-only key because another order/merchant may not be authorized for it.
      * Keep the in-memory cache bounded for long-lived app sessions.
      */
-    private fun cacheResolvedStorageUrl(key: String, url: String) {
+    private fun cacheResolvedStorageUrl(
+        key: String,
+        url: String,
+        expectedEpoch: Long = storageUrlCacheEpoch.get()
+    ) {
         if (key.isBlank() || url.isBlank()) return
-        if (!resolvedStorageUrlCache.containsKey(key) &&
-            resolvedStorageUrlCache.size >= MAX_RESOLVED_STORAGE_URL_CACHE_ENTRIES
-        ) {
-            val iterator = resolvedStorageUrlCache.keys.iterator()
-            var remaining = (resolvedStorageUrlCache.size - MAX_RESOLVED_STORAGE_URL_CACHE_ENTRIES + 1)
-                .coerceAtLeast(1)
-            while (iterator.hasNext() && remaining > 0) {
-                resolvedStorageUrlCache.remove(iterator.next())
-                remaining--
+        synchronized(storageUrlCacheLock) {
+            // A resolution started before logout/account switch must not repopulate a cleared cache.
+            if (storageUrlCacheEpoch.get() != expectedEpoch) return
+            if (!resolvedStorageUrlCache.containsKey(key) &&
+                resolvedStorageUrlCache.size >= MAX_RESOLVED_STORAGE_URL_CACHE_ENTRIES
+            ) {
+                val iterator = resolvedStorageUrlCache.keys.iterator()
+                var remaining = (resolvedStorageUrlCache.size - MAX_RESOLVED_STORAGE_URL_CACHE_ENTRIES + 1)
+                    .coerceAtLeast(1)
+                while (iterator.hasNext() && remaining > 0) {
+                    resolvedStorageUrlCache.remove(iterator.next())
+                    remaining--
+                }
             }
+            resolvedStorageUrlCache[key] = url
         }
-        resolvedStorageUrlCache[key] = url
     }
 
     fun getMigrationRecordsForMerchant(merchantUid: String): List<ImageMigrationRecord> {
@@ -267,7 +278,10 @@ object FirebaseStorageManager {
 
     /** Clears account-scoped image URLs when the merchant session ends or changes. */
     fun clearResolvedStorageUrlCache() {
-        resolvedStorageUrlCache.clear()
+        synchronized(storageUrlCacheLock) {
+            storageUrlCacheEpoch.incrementAndGet()
+            resolvedStorageUrlCache.clear()
+        }
         inFlightStorageResolutions.clear()
         lastResolutionDiagnostics.clear()
     }
@@ -577,6 +591,7 @@ object FirebaseStorageManager {
         orderId: String? = null,
         bypassCache: Boolean = false
     ): String = withContext(Dispatchers.IO) {
+        val resolutionEpoch = storageUrlCacheEpoch.get()
         val trimmed = rawPathOrUrl?.trim().orEmpty()
         if (trimmed.isEmpty() || isPlaceholderAvatarUrl(trimmed) || isLocalDeviceUri(trimmed)) {
             return@withContext ""
@@ -638,7 +653,7 @@ object FirebaseStorageManager {
             }
 
             if (sdkUrl.isNotEmpty()) {
-                cacheResolvedStorageUrl(cacheKey, sdkUrl)
+                cacheResolvedStorageUrl(cacheKey, sdkUrl, resolutionEpoch)
                 lastResolutionDiagnostics.remove(normalizedPath)
                 sdkUrl
             } else {
@@ -648,7 +663,7 @@ object FirebaseStorageManager {
                         orderId = cleanOrderId.ifBlank { null }
                     )
                     if (isValidDisplayableCaptainPhoto(signedUrl)) {
-                        cacheResolvedStorageUrl(cacheKey, signedUrl)
+                        cacheResolvedStorageUrl(cacheKey, signedUrl, resolutionEpoch)
                         lastResolutionDiagnostics.remove(normalizedPath)
                         signedUrl
                     } else {
