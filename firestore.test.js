@@ -505,6 +505,15 @@ test("subscription_packages and subscription_history allow scoped merchant reads
       planId: "pkg_active",
       status: "expired",
     });
+    await db.collection("payments").doc("payment_a_1").set({
+      merchantId: MERCHANT_A,
+      amount: 350,
+      status: "paid",
+    });
+    await db.collection("manual_subscription_requests").doc("request_a_1").set({
+      merchantId: MERCHANT_A,
+      status: "pending_review",
+    });
   });
 
   const merchADb = testEnv
@@ -515,6 +524,9 @@ test("subscription_packages and subscription_history allow scoped merchant reads
     .firestore();
   const adminDb = testEnv
     .authenticatedContext(ADMIN_UID, { email: "admin@elbatalexpress.com", email_verified: true })
+    .firestore();
+  const unverifiedMerchDb = testEnv
+    .authenticatedContext(MERCHANT_A, { email: "merchanta@example.com", email_verified: false })
     .firestore();
 
   // Active subscription_packages query succeeds for authenticated merchant; inactive/writes fail
@@ -541,6 +553,11 @@ test("subscription_packages and subscription_history allow scoped merchant reads
   );
   await assertSucceeds(merchADb.collection("subscription_history").doc("hist_a_1").get());
   await assertFails(merchADb.collection("subscription_history").doc("hist_b_1").get());
+  // Unverified merchant accounts cannot read private subscription or billing records.
+  await assertFails(unverifiedMerchDb.collection("subscriptions").doc(MERCHANT_A).get());
+  await assertFails(unverifiedMerchDb.collection("subscription_history").doc("hist_a_1").get());
+  await assertFails(unverifiedMerchDb.collection("payments").doc("payment_a_1").get());
+  await assertFails(unverifiedMerchDb.collection("manual_subscription_requests").doc("request_a_1").get());
   await assertFails(
     merchADb.collection("subscription_history").doc("hist_forged").set({
       merchantId: MERCHANT_A,
